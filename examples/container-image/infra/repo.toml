@@ -1,0 +1,12 @@
+# The container-image example (V1-REC-01): build exports a two-platform OCI image, deploy runs it
+# on this machine and probes it. presubmit runs both; package (a push) is never run here.
+schema = "quirq-repo/1"
+
+[qq]
+version = "0.1.0"
+
+[[targets]]
+name = "image"
+kind = "container-image"
+srcs = ["Dockerfile", "site/**"]
+params = { platforms = ["linux/amd64", "linux/arm64"], probes = ["/", "/index.html"] }

@@ -87,6 +87,15 @@ jobs:
         run: >-
           qqrecipes execute deploy --repo .qq/wiki --manifest tests/fixtures/wiki.repo.toml
           --out .qq/out/deploy-wiki
+      # V1-REC-01: the container-image adapter builds the example as a two-platform OCI image and
+      # deploys it, then builds and deploys xo-space's image. Nothing is pushed: package never runs here.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: container-image example builds and deploys through the adapter
+        run: qqrecipes execute deploy --repo examples/container-image --out .qq/out/deploy-example-image
+      - name: xo-space's image builds and deploys through the container-image adapter
+        run: >-
+          qqrecipes execute deploy --repo .qq/xo-space --manifest tests/fixtures/xo-space-image.repo.toml
+          --out .qq/out/deploy-xo-space-image
       # V0-REC-04 done-when: a planted input-handling bug in each kind is caught by a property test.
       # TODO(expert): repeat this in the gate once the merge queue is on (V0-ORG-03).
       - name: planted bug caught by a Hypothesis property test (python-service, pytest)

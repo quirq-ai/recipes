@@ -88,7 +88,8 @@ Plan and every v0 item: [quirq-ai/infra-config](https://github.com/quirq-ai/infr
 | V0-REC-03 | `node-app` adapter (Next.js) | #4 | merged | innernet installs and typechecks through the adapter (it has no tests) |
 | V0-REC-04 | Property tests in `test` | #5 | merged | a planted bug in each kind is caught, in this repo's presubmit only; product CI does not run recipes yet |
 | V0-REC-05 | `deploy` to a canary test environment | #6 | merged | both examples, xo-space and innernet deploy, pass their probes and are torn down on the CI runner |
-| V1-REC-02 | `static-docs` adapter | this PR | open | the example and wiki (at a pinned commit, with `tests/fixtures/wiki.repo.toml`) build, pass the link check, deploy and pass their probes |
+| V1-REC-02 | `static-docs` adapter | #18 | merged | the example and wiki (at a pinned commit, with `tests/fixtures/wiki.repo.toml`) build, pass the link check, deploy and pass their probes |
+| V1-REC-01 | `container-image` adapter | this PR | open | the example builds as a two-platform OCI image and deploys; xo-space's image (at a pinned commit, with `tests/fixtures/xo-space-image.repo.toml`) builds and deploys. Replacing xo-space's publish workflow is the next step, in xo-space and infra-config |
 
 All of this runs in this repo's presubmit, not yet in the gate. xo-space and innernet are checked
 out at pinned commits and read through `quirq-ai/sync`'s fixture manifests, not their own
@@ -102,6 +103,7 @@ GitHub's setup actions at the pinned versions, not yet from `quirq-ai/toolchains
 | `python-service` | fetch, build, run, deploy, bench | python | venv in `.qq/venv` from the pinned CPython; build byte-compiles srcs; run/deploy emit a service action for `params.entry` listening on `$PORT` (`params.port_env`), which `deploy` starts and probes (V0-REC-05); bench times start-up (`params.bench`, V0-PRF-01) |
 | `pytest` | fetch, test | python | installs `requirements-dev.txt`; writes JUnit XML to `{out}/junit/<target>.pytest.xml` |
 | `static-docs` | build, deploy | none (its builder and checks run on node) | builder `npm` (`npm ci --ignore-scripts`, `npm run build`, site in `params.site`, default `dist`) or `none` (the files are the site); then an offline link check: every href and src in the site's HTML (and, with builder `none`, every Markdown link too) must name a file in the site, under `params.base`, and a site with no page fails; JUnit in `{out}/junit/<target>.links.xml`. Deploy serves the site with a small GET-only static server on 127.0.0.1 that serves nothing outside the site (symlinks resolved) and no dot-path, and probes it. No `package` or `test`: a broken link fails the build |
+| `container-image` | build, package, deploy | none (docker and buildx from the machine) | `qq_container.sh`: build exports every `params.platforms` image as an OCI tarball to `{out}/image/<target>.oci.tar` with its digest in `<target>.digest`; package pushes to `params.image` by digest only (no tag) and writes `IMAGE@sha256:...` to `<target>.ref`, with the caller's registry login; deploy builds for the machine, publishes `params.container_port` (given as `$PORT`) on 127.0.0.1 and probes it, removing the container on teardown. Nothing is cached |
 | `node-app` | fetch, build, test, run, deploy, bench | node (bundles pnpm) | `pnpm install --frozen-lockfile`; build runs the `build` script; test runs `typecheck` (or `tsc --noEmit`), then vitest with JUnit or the `test` script; run/deploy use `next start`; bench times GETs of `params.bench.paths` once it is up (V0-PRF-01) |
 
 **Property tests (V0-REC-04).** Hypothesis (Python) and fast-check (TypeScript) tests run as
@@ -121,8 +123,8 @@ each probe are JUnit test cases; `results.json` records the deployment. v0's onl
 `local`: on GitHub, the Actions runner. `qqrecipes execute run` starts a service and keeps it up.
 CI deploys and probes both examples, xo-space and innernet.
 
-infra-config's `kinds.toml` also lists `gatsby-site`, `python-package`, `npm-app` and
-`container-image`, which have no adapter yet (`qqrecipes check-kinds` notes each one).
+infra-config's `kinds.toml` also lists `gatsby-site`, `python-package` and `npm-app`,
+which have no adapter yet (`qqrecipes check-kinds` notes each one).
 
 Each adapter's docstring lists its `params`. `examples/` holds small repos that CI builds and tests
 through the adapters, and CI also runs xo-space's pytest suite and innernet's build and typecheck through them.
