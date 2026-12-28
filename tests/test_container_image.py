@@ -100,7 +100,9 @@ def test_bad_params_are_errors(tmp_path, params, message):
 
 @needs_docker
 def test_example_builds_a_two_platform_image_and_deploys(tmp_path):
-    assert main(["execute", "deploy", "--repo", str(EXAMPLE), "--out", str(tmp_path)]) == 0
+    rc = main(["execute", "deploy", "--repo", str(EXAMPLE), "--out", str(tmp_path)])
+    logs = "".join(f"--- {p.name}\n{p.read_text()}" for p in sorted((tmp_path / "logs").glob("*.log")))
+    assert rc == 0, logs
     digest = (tmp_path / "image" / "image.digest").read_text().strip()
     assert digest.startswith("sha256:") and len(digest) == 71
     assert (tmp_path / "image" / "image.oci.tar").stat().st_size > 0

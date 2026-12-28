@@ -10,6 +10,8 @@
 #   qq_container.sh serve   TAG DOCKERFILE CONTEXT PORT CONTAINER_PORT
 #       build for this machine, run it with CONTAINER_PORT published on 127.0.0.1:PORT, and remove
 #       the container when this script is told to stop
+#
+# build and package run on a docker-container builder named qq-recipes, created if missing.
 set -euo pipefail
 
 die() { echo "qq: $*" >&2; exit 2; }
@@ -29,7 +31,13 @@ case "$mode" in
       [ $# -eq 6 ] || die "package needs IMAGE"
       output="type=image,name=$6,push-by-digest=true,name-canonical=true,push=true"
     fi
-    docker buildx build --file "$dockerfile" --platform "$platforms" --provenance=false \
+    # The docker driver can export OCI or several platforms only with the containerd image store,
+    # which many machines (GitHub's runners among them) do not turn on. A docker-container
+    # builder of our own works the same everywhere.
+    builder=qq-recipes
+    docker buildx inspect "$builder" >/dev/null 2>&1 \
+      || docker buildx create --name "$builder" --driver docker-container >/dev/null
+    docker buildx build --builder "$builder" --file "$dockerfile" --platform "$platforms" --provenance=false \
       --metadata-file "$meta" --output "$output" "$context"
     digest=$(sed -n 's/.*"containerimage.digest": *"\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$meta" | head -n1)
     [ -n "$digest" ] || die "buildx wrote no image digest to $meta"
