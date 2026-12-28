@@ -111,7 +111,8 @@ def run(action: Action, env: Env) -> ActionResult:
             f.write(f"\nqq: could not start {argv[0]!r}: {e.strerror or e}\n".encode())
             code = 127
     duration = time.monotonic() - started
-    outputs = {o: digest.path_digest(cwd / o) for o in action.outputs}
+    # An output may name {out}, like the argv; it is keyed by the name the action declares.
+    outputs = {o: digest.path_digest(cwd / env.resolve(o, action.target)) for o in action.outputs}
     junit = native_junit(action, env)
     if junit is None or (code != 0 and not junit_has_failures(junit)):
         junit = write_junit(action, code, duration, log, out / "junit" / f"{slug(action)}.xml")

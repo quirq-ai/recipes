@@ -1,16 +1,23 @@
 """container-image: a container image built from a Dockerfile, pinned by digest (V1-REC-01).
 
     build    build the image for every platform in params.platforms and export it as an OCI
-             tarball, {out}/image/<target>.oci.tar, with its index digest in <target>.digest.
-             Nothing is pushed
-    package  build the same and push it to params.image by digest only, with no tag (release moves
-             channel tags such as :canary); the pushed reference, IMAGE@sha256:..., is written to
-             {out}/image/<target>.ref. The registry login is the caller's (CI's) job
-    deploy   build for this machine, run the container with its port published on 127.0.0.1, wait
-             for params.ready_path and probe params.probes; the container is removed on teardown
+             tarball, {out}/image/<target>.oci.tar, with its index digest in <target>.digest (the
+             action's declared output). Nothing is pushed
+    package  push the image build recorded to params.image by digest only, with no tag (release
+             moves channel tags such as :canary), and write IMAGE@sha256:... to
+             {out}/image/<target>.ref. It refuses to push anything but the recorded digest. The
+             registry login is the caller's (CI's) job
+    deploy   load the recorded image's manifest for this machine into docker (checked against the
+             built tarball), then run it with its port published on 127.0.0.1 only, wait for
+             params.ready_path and probe params.probes; the container and the local image are
+             removed on teardown
 
-All three run `qq_container.sh` with docker and buildx from the machine (kinds.toml names no
-toolchain for this kind), so no action is cached: buildx keeps its own layer cache.
+All of them run `qq_container.py` with docker and buildx from the machine (kinds.toml names no
+toolchain for this kind), so no action is cached: buildx keeps its own layer cache, on a builder
+named qq-recipes that stays after a run (`docker buildx rm qq-recipes` removes it). The build
+context never includes `.qq` or the output folder. Digests are reproducible only when the
+Dockerfile's own steps are: timestamps come from SOURCE_DATE_EPOCH, but a step that installs
+moving packages gives a new digest each time.
 
 params:
     dockerfile      the Dockerfile, relative to the repo root (default "Dockerfile")
@@ -29,11 +36,12 @@ from pathlib import Path, PurePosixPath
 
 from qqrecipes.contract import Adapter, ContractError, Service
 
-HELPER = "{adapter}/qq_container.sh"
+HELPER = "{adapter}/qq_container.py"
 KNOWN = {"dockerfile", "context", "platforms", "image", "container_port", "ready_path", "probes"}
 PLATFORM = re.compile(r"^[a-z0-9]+/[a-z0-9_]+(/[a-z0-9]+)?$")
-# A registry repository with no tag or digest: host[:port]/path, lower case.
-IMAGE = re.compile(r"^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+$")
+# A registry repository with no tag or digest: host[:port]/path, lower case. The host must look
+# like one (a dot, a port or localhost), so a bare name never means Docker Hub by accident.
+IMAGE = re.compile(r"(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+|localhost)(?::[0-9]+)?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+")
 
 
 def _relative(target, key: str, value) -> str:
@@ -65,10 +73,10 @@ class ContainerImage(Adapter):
             fail(f"params.context {context!r} is not a directory")
         platforms = target.params.get("platforms", ["linux/amd64"])
         if (not isinstance(platforms, list) or not platforms
-                or not all(isinstance(p, str) and PLATFORM.match(p) for p in platforms)):
+                or not all(isinstance(p, str) and PLATFORM.fullmatch(p) for p in platforms)):
             fail("params.platforms must be a non-empty list such as [\"linux/amd64\", \"linux/arm64\"]")
         image = target.params.get("image")
-        if image is not None and not (isinstance(image, str) and IMAGE.match(image)):
+        if image is not None and not (isinstance(image, str) and IMAGE.fullmatch(image)):
             fail(f"params.image {image!r} must be a registry repository such as ghcr.io/quirq-ai/name,"
                  " with no tag or digest")
         port = target.params.get("container_port", 8080)
@@ -77,20 +85,24 @@ class ContainerImage(Adapter):
         return {"dockerfile": dockerfile, "context": context, "platforms": ",".join(platforms),
                 "image": image, "port": port}
 
+    def _helper(self, target, ctx, capability, name, args, **kw):
+        return self.action(target, ctx, capability, name, ["python3", HELPER, *args], cacheable=False, **kw)
+
     def build(self, target, ctx):
         s = self._settings(target, ctx)
-        return [self.action(target, ctx, "build", "image",
-                            ["bash", HELPER, "build", "{out}/image", target.name, s["dockerfile"],
-                             s["context"], s["platforms"]], cacheable=False)]
+        return [self._helper(target, ctx, "build", "image",
+                             ["build", "{out}/image", target.name, s["dockerfile"], s["context"], s["platforms"]],
+                             outputs=(f"{{out}}/image/{target.name}.digest",))]
 
     def package(self, target, ctx):
         s = self._settings(target, ctx)
         if not s["image"]:
             raise ContractError(f"target {target.name!r} (container-image): package needs params.image,"
                                 " the registry repository to push to")
-        return [self.action(target, ctx, "package", "push",
-                            ["bash", HELPER, "package", "{out}/image", target.name, s["dockerfile"],
-                             s["context"], s["platforms"], s["image"]], cacheable=False)]
+        return [self._helper(target, ctx, "package", "push",
+                             ["package", "{out}/image", target.name, s["dockerfile"], s["context"],
+                              s["platforms"], s["image"]],
+                             outputs=(f"{{out}}/image/{target.name}.ref",))]
 
     def deploy(self, target, ctx):
         s = self._settings(target, ctx)
@@ -98,9 +110,13 @@ class ContainerImage(Adapter):
         probes = target.params.get("probes", [ready])
         if not isinstance(probes, list) or not all(isinstance(p, str) for p in probes):
             raise ContractError(f"target {target.name!r} (container-image): params.probes must be a list of paths")
-        argv = ["bash", HELPER, "serve", target.name, s["dockerfile"], s["context"], "{port}", str(s["port"])]
-        return [self.action(target, ctx, "deploy", "serve", argv, cacheable=False,
-                            service=Service(ready_path=ready, probes=tuple(probes)))]
+        # Loading is its own step, outside the readiness limit; serve only starts the loaded image.
+        load = self._helper(target, ctx, "deploy", "load",
+                            ["load", "{out}/image", target.name, s["dockerfile"], s["context"]])
+        serve = self._helper(target, ctx, "deploy", "serve",
+                             ["serve", "{out}/image", target.name, "{port}", str(s["port"])],
+                             service=Service(ready_path=ready, probes=tuple(probes)))
+        return [load, serve]
 
 
 ADAPTER = ContainerImage()

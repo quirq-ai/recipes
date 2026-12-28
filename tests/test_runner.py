@@ -95,3 +95,11 @@ def test_a_run_on_the_tool_from_path_is_not_cacheable(tmp_path):
     assert not runner.run(a, runner.Env(repo=tmp_path, out=tmp_path / "out")).cacheable
     pinned = runner.Env(repo=tmp_path, out=tmp_path / "out", toolchains={"py": tmp_path})
     assert runner.run(a, pinned).cacheable
+
+
+def test_an_output_may_name_the_out_folder(tmp_path):
+    env = runner.Env(repo=tmp_path / "repo", out=tmp_path / "out")
+    (tmp_path / "repo").mkdir()
+    r = runner.run(act(["sh", "-c", "mkdir -p \"$0\" && echo d > \"$0/x.digest\"", "{out}/img"],
+                       outputs=("{out}/img/x.digest",)), env)
+    assert r.ok and r.output_digests["{out}/img/x.digest"].startswith("sha256:")

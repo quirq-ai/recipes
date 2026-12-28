@@ -95,7 +95,6 @@ jobs:
           --out .qq/out/deploy-wiki
       # V1-REC-01: the container-image adapter builds the example as a two-platform OCI image and
       # deploys it, then builds and deploys xo-space's image. Nothing is pushed: package never runs here.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
       - name: container-image example builds and deploys through the adapter
         run: qqrecipes execute deploy --repo examples/container-image --out .qq/out/deploy-example-image
       - name: xo-space's image builds and deploys through the container-image adapter
@@ -135,5 +134,8 @@ jobs:
         if: always()
         with:
           name: results
-          path: .qq/out/
+          # Image tarballs stay out: one is a whole image, and the digests are in the results.
+          path: |
+            .qq/out/
+            !.qq/out/**/*.oci.tar
           if-no-files-found: ignore
