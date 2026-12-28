@@ -73,6 +73,20 @@ jobs:
           --out .qq/out/innernet
       - name: node-app example through the adapter
         run: qqrecipes execute test --repo examples/node-app --out .qq/out/example-node
+      # V1-REC-02 done-when: wiki onboards as static-docs with a manifest and no core code. Each
+      # deploy builds the site, checks every link inside it, serves it here and probes it.
+      - name: static-docs example builds, link-checks and deploys through the adapter
+        run: qqrecipes execute deploy --repo examples/static-docs --out .qq/out/deploy-example-docs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: quirq-ai/wiki
+          ref: 697412153ea75f6f9da78e1e678a00585f0a2fa7  # TODO(expert): let rollers move this pin.
+          path: .qq/wiki
+          persist-credentials: false
+      - name: wiki builds, link-checks and deploys through the static-docs adapter
+        run: >-
+          qqrecipes execute deploy --repo .qq/wiki --manifest tests/fixtures/wiki.repo.toml
+          --out .qq/out/deploy-wiki
       # V0-REC-04 done-when: a planted input-handling bug in each kind is caught by a property test.
       # TODO(expert): repeat this in the gate once the merge queue is on (V0-ORG-03).
       - name: planted bug caught by a Hypothesis property test (python-service, pytest)
