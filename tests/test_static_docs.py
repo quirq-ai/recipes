@@ -1,5 +1,7 @@
+import http.client
 import json
 import shutil
+import socket
 import subprocess
 import textwrap
 from pathlib import Path
@@ -63,7 +65,7 @@ def test_npm_site_installs_builds_then_checks_links(tmp_path):
     assert acts[1].argv == ("{toolchain:node}npm", "run", "build") and acts[1].outputs == ("dist",)
     links = acts[2]
     assert links.argv == ("{toolchain:node}node", "{adapter}/qq_linkcheck.mjs", "dist",
-                          "{out}/junit/site.links.xml", "/")
+                          "{out}/junit/site.links.xml", "/", "html")
     assert links.junit == "{out}/junit/site.links.xml"
     assert not links.cacheable  # it reads the build's output, which the input root does not cover
     assert all(dict(a.toolchains).keys() == {"node"} for a in acts)
@@ -74,7 +76,7 @@ def test_plain_site_is_only_link_checked_and_cacheable(tmp_path):
     (tmp_path / "a.html").write_text("ok")
     acts = build_actions(tmp_path)
     assert [a.name for a in acts] == ["links"]
-    assert acts[0].argv[2] == "." and acts[0].cacheable
+    assert acts[0].argv[2] == "." and acts[0].argv[-1] == "all" and acts[0].cacheable
 
 
 def test_params_site_base_and_dir(tmp_path):
@@ -83,7 +85,7 @@ def test_params_site_base_and_dir(tmp_path):
     acts = build_actions(tmp_path, 'params = { dir = "docs", site = "out", base = "/wiki" }',
                          srcs='["docs/**"]')
     assert {a.workdir for a in acts} == {"docs"}
-    assert acts[-1].argv[2:] == ("out", "{out}/junit/site.links.xml", "/wiki/")
+    assert acts[-1].argv[2:] == ("out", "{out}/junit/site.links.xml", "/wiki/", "html")
 
 
 @pytest.mark.parametrize("params,needle", [
@@ -118,9 +120,9 @@ def test_deploy_serves_the_site(tmp_path):
     assert not serve.cacheable
 
 
-def linkcheck(site: Path, out: Path, base="/"):
+def linkcheck(site: Path, out: Path, base="/", pages="auto"):
     junit = out / "links.xml"
-    proc = subprocess.run(["node", str(ADAPTER_DIR / "qq_linkcheck.mjs"), str(site), str(junit), base],
+    proc = subprocess.run(["node", str(ADAPTER_DIR / "qq_linkcheck.mjs"), str(site), str(junit), base, pages],
                           capture_output=True, text=True, timeout=60)
     return proc, junit
 
@@ -197,3 +199,118 @@ def test_example_builds_and_deploys(tmp_path):
     assert main(["execute", "deploy", "--repo", str(example), "--out", str(tmp_path / "d")]) == 0
     deployment = json.loads((tmp_path / "d" / "results.json").read_text())[-1]["deployment"]
     assert [p["path"] for p in deployment["probes"]] == ["/", "/guide/", "/assets/site.css"]
+
+
+@needs_node
+def test_linkcheck_fails_an_empty_site(tmp_path):
+    site = tmp_path / "dist"
+    site.mkdir()
+    (site / "app.js").write_text("")
+    proc, junit = linkcheck(site, tmp_path, pages="html")
+    assert proc.returncode == 1 and "empty site" in proc.stderr
+    assert 'failures="1"' in junit.read_text()
+
+
+@needs_node
+def test_linkcheck_all_checks_markdown_beside_html(tmp_path):
+    site = tmp_path / "docs"
+    write(site, {"widget.html": "<p>hi</p>", "README.md": "[gone](missing.md) and [ok](widget.html)"})
+    proc, _ = linkcheck(site, tmp_path, pages="all")
+    assert proc.returncode == 1 and "README.md -> missing.md" in proc.stdout
+    proc, _ = linkcheck(site, tmp_path, pages="html")  # a built site: Markdown is data
+    assert proc.returncode == 0
+
+
+@needs_node
+def test_linkcheck_comment_opener_inside_a_script_hides_nothing(tmp_path):
+    site = tmp_path / "site"
+    write(site, {"index.html": '<script>const a = "<!--";</script><a href="gone.html">x</a><!-- end -->'
+                               '<!-- <script> --><a href="gone2.html">y</a>'})
+    proc, _ = linkcheck(site, tmp_path)
+    assert proc.returncode == 1
+    assert "index.html -> gone.html" in proc.stdout and "index.html -> gone2.html" in proc.stdout
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def served(tmp_path):
+    """qq_serve.mjs on a site with a 404 page, a symlink out of it and a dot-directory."""
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret")
+    site = tmp_path / "site"
+    write(site, {"index.html": "home", "a.html": "a", "404.html": "custom 404",
+                 ".git/config": "[core]", ".env": "TOKEN=x"})
+    (site / "leak.txt").symlink_to(outside)
+    (site / "leakdir").symlink_to(tmp_path)
+    port = free_port()
+    proc = subprocess.Popen(["node", str(ADAPTER_DIR / "qq_serve.mjs"), str(site), str(port), "/docs/"],
+                            stdout=subprocess.PIPE, text=True)
+    line = proc.stdout.readline()
+    try:
+        yield port, line
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def get(port, path, host="127.0.0.1"):
+    conn = http.client.HTTPConnection(host, port, timeout=5)
+    try:
+        conn.request("GET", path)
+        r = conn.getresponse()
+        return r.status, r.read().decode()
+    finally:
+        conn.close()
+
+
+@needs_node
+def test_server_serves_inside_base_and_answers_404_with_the_sites_page(served):
+    port, line = served
+    assert "http://127.0.0.1:" in line
+    assert get(port, "/docs/a.html") == (200, "a")
+    assert get(port, "/docs/a") == (200, "a")
+    assert get(port, "/docs/missing.html") == (404, "custom 404")
+    assert get(port, "/a.html")[0] == 404  # outside BASE (/docs/)
+    assert get(port, "/xdoc/a.html")[0] == 404  # same length as BASE, still outside it
+
+
+@needs_node
+def test_server_never_leaves_the_site_or_serves_dot_paths(tmp_path):
+    site = tmp_path / "site"
+    write(site, {"a.html": "a", ".git/config": "[core]", ".env": "TOKEN=x"})
+    (tmp_path / "secret.txt").write_text("secret")
+    (site / "leak.txt").symlink_to(tmp_path / "secret.txt")
+    (site / "leakdir").symlink_to(tmp_path)
+    port = free_port()
+    proc = subprocess.Popen(["node", str(ADAPTER_DIR / "qq_serve.mjs"), str(site), str(port)],
+                            stdout=subprocess.PIPE, text=True)
+    proc.stdout.readline()
+    try:
+        for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/%2e%2e%5csecret.txt",
+                                 "/leak.txt", "/leakdir/secret.txt", "/.git/config", "/.env", "/%2egit/config"):
+            status, body = get(port, path)
+            assert status == 404 and "secret" not in body and "TOKEN" not in body and "[core]" not in body, path
+        assert get(port, "/a.html") == (200, "a")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+@needs_node
+@pytest.mark.skipif(not Path("/proc/net/tcp").exists(), reason="reads Linux /proc/net/tcp")
+def test_server_listens_on_loopback_only(served):
+    port, _ = served
+    listening = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if Path(table).exists():
+            for row in Path(table).read_text().splitlines()[1:]:
+                local, state = row.split()[1], row.split()[3]
+                addr, hexport = local.rsplit(":", 1)
+                if state == "0A" and int(hexport, 16) == port:  # 0A: LISTEN
+                    listening.add(addr)
+    assert listening == {"0100007F"}  # 127.0.0.1, and nothing else

@@ -100,8 +100,10 @@ class StaticDocs(Adapter):
                                        env={"CI": "1", "ASTRO_TELEMETRY_DISABLED": "1"}, toolchains=node,
                                        outputs=(s["site"],)))
         junit = f"{{out}}/junit/{target.name}.links.xml"
+        # A built site's .md files are data it serves; a plain folder's are its pages, beside any HTML.
+        pages = "html" if s["builder"] == "npm" else "all"
         actions.append(self.action(target, ctx, "build", "links",
-                                   [NODE, "{adapter}/qq_linkcheck.mjs", s["site"], junit, s["base"]],
+                                   [NODE, "{adapter}/qq_linkcheck.mjs", s["site"], junit, s["base"], pages],
                                    workdir=s["dir"], toolchains=node, junit=junit,
                                    # After a build its input is the build's output, which the
                                    # input root does not cover; a plain site is its own input.

@@ -1,21 +1,25 @@
 // Link check for a static site or a folder of Markdown (static-docs, V1-REC-02).
 //
-//   node qq_linkcheck.mjs SITE_DIR JUNIT_PATH [BASE]
+//   node qq_linkcheck.mjs SITE_DIR JUNIT_PATH [BASE] [PAGES]
 //
-// Every link inside the site must resolve to a file in SITE_DIR: href and src attributes in its
-// .html pages, or, in a site with no .html page (a folder of Markdown), [text](target) links in its
-// .md files. A built site's .md files are data it serves, not its pages, so they are not checked. A path link resolves as the file itself,
-// PATH/index.html, PATH.html or PATH.md. Links with a scheme (https:, mailto:, ...), protocol-
-// relative links (//host) and bare fragments (#id) are not followed: the check is offline and
-// says nothing about other hosts. BASE is the path the site is served under ("/" by default);
-// a root link outside BASE is broken. Writes one JUnit case per page with a broken link, plus
-// one summary case, and exits 1 if any link is broken.
+// Every link inside the site must resolve to a file in SITE_DIR. PAGES says which files are pages:
+//   html  only .html pages (their href and src attributes): a built site, whose .md files are
+//         data it serves rather than pages
+//   all   .html pages and the [text](target) links of .md files: a folder of files that are the
+//         site as they are, where a README.md is as much a page as an .html file
+//   auto  (default) .html pages, or the .md files in a site with no .html page
+// A path link resolves as the file itself, PATH/index.html, PATH.html, PATH.md or PATH/README.md.
+// Links with a scheme (https:, mailto:, ...), protocol-relative links (//host) and bare fragments
+// (#id) are not followed: the check is offline and says nothing about other hosts. BASE is the
+// path the site is served under ("/" by default); a root link outside BASE is broken. A site with
+// no page at all fails: an empty build is not a site. Writes one JUnit case per page with a
+// broken link, plus one summary case, and exits 1 if any link is broken.
 import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 
-const [siteArg, junitPath, baseArg = "/"] = process.argv.slice(2);
-if (!siteArg || !junitPath) {
-  console.error("usage: qq_linkcheck.mjs SITE_DIR JUNIT_PATH [BASE]");
+const [siteArg, junitPath, baseArg = "/", pagesArg = "auto"] = process.argv.slice(2);
+if (!siteArg || !junitPath || !["html", "all", "auto"].includes(pagesArg)) {
+  console.error("usage: qq_linkcheck.mjs SITE_DIR JUNIT_PATH [BASE] [html|all|auto]");
   process.exit(2);
 }
 const site = resolve(siteArg);
@@ -46,15 +50,18 @@ const ATTR = /\s(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi;
 const MD_LINK = /!?\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
 const FENCE = /^(```|~~~)[^\n]*\n[\s\S]*?^\1[ \t]*$/gm;
 const COMMENT = /<!--[\s\S]*?-->/g;
+// A comment, or a <script>/<style> element, whichever starts first: a "<!--" inside a script is
+// script text, and a "<script>" inside a comment is comment text.
+const NOT_MARKUP = /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 
 function linksOf(file) {
   const text = readFileSync(file, "utf8");
   const ext = extname(file).toLowerCase();
   const links = [];
   if (ext === ".html" || ext === ".htm") {
-    // Skip <script> and <style> bodies: their text is not markup.
-    const markup = text.replace(COMMENT, "").replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, (m) =>
-      m.slice(0, m.indexOf(">") + 1));
+    // Skip comments and <script> and <style> bodies: their text is not markup. A script keeps its
+    // start tag, whose src is a link.
+    const markup = text.replace(NOT_MARKUP, (m) => (m.startsWith("<!--") ? "" : m.slice(0, m.indexOf(">") + 1)));
     for (const tag of markup.matchAll(TAG)) {
       for (const m of tag[0].matchAll(ATTR)) links.push(decodeEntities(m[1] ?? m[2] ?? m[3]));
     }
@@ -91,7 +98,11 @@ function target(file, link) {
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const files = walk(site);
 const html = files.filter((f) => /\.html?$/i.test(f));
-const pages = (html.length ? html : files.filter((f) => /\.md$/i.test(f))).sort();
+const markdown = files.filter((f) => /\.md$/i.test(f));
+const pages = (pagesArg === "all" ? [...html, ...markdown] : pagesArg === "html" || html.length ? html : markdown).sort();
+if (pages.length === 0) {
+  console.error(`qq: ${siteArg} has no ${pagesArg === "html" ? ".html" : ".html or .md"} page; an empty site is not a site`);
+}
 const broken = new Map();
 let checked = 0;
 for (const page of pages) {
@@ -110,15 +121,16 @@ for (const page of pages) {
 const esc = (s) => s.replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]);
 const brokenCount = [...broken.values()].reduce((n, l) => n + l.length, 0);
 const cases = [`  <testcase classname="links" name="${pages.length} pages, ${checked} links">${brokenCount
-  ? `<failure message="${brokenCount} broken links on ${broken.size} pages"/>` : ""}</testcase>`];
+  ? `<failure message="${brokenCount} broken links on ${broken.size} pages"/>`
+  : pages.length === 0 ? `<failure message="no pages: the site is empty"/>` : ""}</testcase>`];
 for (const [page, links] of broken) {
   cases.push(`  <testcase classname="links" name="${esc(page)}"><failure message="${esc(`${links.length} broken`)}">${
     esc(links.join("\n"))}</failure></testcase>`);
 }
 mkdirSync(dirname(resolve(junitPath)), { recursive: true });
 writeFileSync(junitPath, `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="links" tests="${cases.length}"` +
-  ` failures="${broken.size ? broken.size + 1 : 0}">\n${cases.join("\n")}\n</testsuite>\n`);
+  ` failures="${broken.size ? broken.size + 1 : pages.length === 0 ? 1 : 0}">\n${cases.join("\n")}\n</testsuite>\n`);
 
 for (const [page, links] of broken) for (const l of links) console.log(`broken: ${page} -> ${l}`);
 console.log(`qq: ${pages.length} pages, ${checked} links, ${brokenCount} broken`);
-process.exit(brokenCount ? 1 : 0);
+process.exit(brokenCount || pages.length === 0 ? 1 : 0);
