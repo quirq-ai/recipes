@@ -15,6 +15,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       # The CPython the manifests pin (3.14.8), until recipes uses the toolchain quirq-ai/toolchains
       # publishes (V0-TCH-01). The adapters check the full version against the manifest.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -31,6 +33,7 @@ jobs:
           repository: quirq-ai/infra-config
           ref: a698da40d6ef9a3d79ccd9393417f094ec935123  # TODO(expert): let rollers move this pin.
           path: .qq/infra-config
+          persist-credentials: false
       - run: python -m pip install --quiet -r .qq/infra-config/requirements.txt
       - name: adapters match infra-config kinds.toml
         run: qqrecipes check-kinds --infra-config .qq/infra-config
@@ -45,11 +48,13 @@ jobs:
           repository: quirq-ai/xo-space
           ref: 3bb8687307144ab604723e7c13f49753b22dc0e0  # TODO(expert): let rollers move this pin.
           path: .qq/xo-space
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: quirq-ai/sync
           ref: 9821f745690d5150cac70cd2eee54c97d431e6c3
           path: .qq/sync
+          persist-credentials: false
       - name: xo-space builds and tests through the adapters
         run: >-
           qqrecipes execute test --repo .qq/xo-space --manifest .qq/sync/tests/fixtures/xo-space.repo.toml
@@ -67,6 +72,7 @@ jobs:
           repository: quirq-ai/innernet
           ref: da9b84cf811f4358e3ee0b5d9d4388b69bf481e9  # TODO(expert): let rollers move this pin.
           path: .qq/innernet
+          persist-credentials: false
       - name: innernet builds and tests through the adapter
         run: >-
           qqrecipes execute test --repo .qq/innernet --manifest .qq/sync/tests/fixtures/innernet.repo.toml
@@ -87,6 +93,14 @@ jobs:
         run: >-
           qqrecipes execute deploy --repo .qq/wiki --manifest tests/fixtures/wiki.repo.toml
           --out .qq/out/deploy-wiki
+      # V1-REC-01: the container-image adapter builds the example as a two-platform OCI image and
+      # deploys it, then builds and deploys xo-space's image. Nothing is pushed: package never runs here.
+      - name: container-image example builds and deploys through the adapter
+        run: qqrecipes execute deploy --repo examples/container-image --out .qq/out/deploy-example-image
+      - name: xo-space's image builds and deploys through the container-image adapter
+        run: >-
+          qqrecipes execute deploy --repo .qq/xo-space --manifest tests/fixtures/xo-space-image.repo.toml
+          --out .qq/out/deploy-xo-space-image
       # V0-REC-04 done-when: a planted input-handling bug in each kind is caught by a property test.
       # TODO(expert): repeat this in the gate once the merge queue is on (V0-ORG-03).
       - name: planted bug caught by a Hypothesis property test (python-service, pytest)
@@ -120,5 +134,8 @@ jobs:
         if: always()
         with:
           name: results
-          path: .qq/out/
+          # Image tarballs stay out: one is a whole image, and the digests are in the results.
+          path: |
+            .qq/out/
+            !.qq/out/**/*.oci.tar
           if-no-files-found: ignore

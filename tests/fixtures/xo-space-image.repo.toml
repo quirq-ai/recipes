@@ -1,0 +1,13 @@
+# xo-space's container image through the container-image adapter (V1-REC-01). presubmit builds it
+# and deploys it on the runner (linux/amd64 only, to keep presubmit short; xo-space's own publish
+# workflow builds linux/amd64 and linux/arm64) at a pinned commit. It never runs package (a push).
+schema = "quirq-repo/1"
+
+[qq]
+version = "0.1.0"
+
+[[targets]]
+name = "image"
+kind = "container-image"
+srcs = ["Dockerfile"]
+params = { image = "ghcr.io/quirq-ai/xo-space", platforms = ["linux/amd64"], container_port = 5002, ready_path = "/health", probes = ["/health"] }
