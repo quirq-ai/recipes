@@ -41,6 +41,9 @@ class PythonService(Adapter):
     def fetch(self, target, ctx):
         return [*_python.venv_actions(self, target, ctx), _python.install(self, target, ctx, "requirements.txt")]
 
+    def vendor(self, target, ctx):
+        return _python.vendor(self, target, ctx, "requirements.txt")
+
     def build(self, target, ctx):
         # Byte-compile every source: a syntax error anywhere fails the build.
         argv = [_python.VENV_PYTHON, "-m", "compileall", "-q", "-x", r"(^|/)(\.qq|\.git|venv|\.venv)/",

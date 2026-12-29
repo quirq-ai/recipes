@@ -33,7 +33,12 @@ from pathlib import Path
 
 from qqrecipes import digest as _digest
 
-CAPABILITIES = ("fetch", "build", "test", "package", "run", "deploy", "bench", "fuzz")
+CAPABILITIES = ("fetch", "build", "test", "package", "run", "deploy", "bench", "fuzz", "vendor")
+# Optional capabilities: infra-config's kinds.toml need not list them, and an adapter without one
+# works as before. `vendor` (V1-SYN-01) downloads a target's dependencies, with their licence files
+# and a `qq-vendor/1` report, into {out}/vendor/<target> for a mirror bundle; it runs on its own,
+# without fetch or build.
+OPTIONAL_CAPABILITIES = ("vendor",)
 
 
 class State(StrEnum):

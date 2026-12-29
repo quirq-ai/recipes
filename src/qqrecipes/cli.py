@@ -25,7 +25,7 @@ from qqsync.errors import ManifestError
 from qqsync.manifest import load as load_manifest
 
 from qqrecipes import bench, loader, runner, service
-from qqrecipes.contract import CAPABILITIES, ContractError, State
+from qqrecipes.contract import CAPABILITIES, OPTIONAL_CAPABILITIES, ContractError, State
 from qqrecipes.plan import plan
 
 
@@ -53,6 +53,10 @@ def check_kinds(kinds_cfg: dict) -> tuple[list[str], list[str]]:
         caps = loader.load(name).capabilities()
         implemented = {c for c, s in caps.items() if s is State.IMPLEMENTED}
         listed = set(k["capabilities"])
+        # An optional capability is compared only when kinds.toml lists it; otherwise it is a note.
+        for c in sorted((implemented - listed) & set(OPTIONAL_CAPABILITIES)):
+            notes.append(f"{name}: the adapter also implements the optional {c!r}, not listed in kinds.toml")
+            implemented.discard(c)
         if implemented != listed:
             problems.append(
                 f"{name}: kinds.toml lists {sorted(listed)} but the adapter implements"

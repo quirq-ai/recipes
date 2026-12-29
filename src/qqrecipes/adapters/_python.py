@@ -2,13 +2,17 @@
 from the pinned CPython, under `.qq/venv` so it is never an input."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+from qqrecipes.adapters import _vendor_python
 from qqrecipes.contract import Action, Adapter, ContractError, Context, Target
 
 TOOLCHAIN = "python"
 INTERPRETER = "{toolchain:python}python3"
 VENV_PYTHON = "{repo}/.qq/venv/bin/python"
+# A mirror bundle unpacked here makes fetch install from it alone (V1-SYN-01).
+VENDOR_ENV = "QQ_VENDOR_DIR"
 
 
 def pinned_version(ctx: Context) -> str | None:
@@ -50,30 +54,58 @@ def version_check(version: str) -> str:
             f"sys.exit(0 if v == '{version}' else 'pinned CPython {version}, found ' + v + ' at ' + sys.executable)")
 
 
-def venv_actions(adapter: Adapter, target: Target, ctx: Context) -> list[Action]:
+def venv_actions(adapter: Adapter, target: Target, ctx: Context, capability: str = "fetch") -> list[Action]:
     """Check the interpreter is the pinned version, create (or reuse) the venv, check it too."""
     actions = []
     version = pinned_version(ctx)
     if version:
         # TODO(expert): also check the toolchain digest once CI runs quirq-ai/toolchains' CPython
         # (V0-TCH-01) instead of actions/setup-python at the same version.
-        actions.append(adapter.action(target, ctx, "fetch", "toolchain-check",
+        actions.append(adapter.action(target, ctx, capability, "toolchain-check",
                                       [INTERPRETER, "-c", version_check(version)]))
-    actions.append(adapter.action(target, ctx, "fetch", "venv",
+    actions.append(adapter.action(target, ctx, capability, "venv",
                                   [INTERPRETER, "-c", MAKE_VENV, "{repo}/.qq/venv"], cacheable=False))
     if version:
-        actions.append(adapter.action(target, ctx, "fetch", "venv-check",
+        actions.append(adapter.action(target, ctx, capability, "venv-check",
                                       [VENV_PYTHON, "-c", version_check(version)], cacheable=False))
     return actions
 
 
-def install(adapter: Adapter, target: Target, ctx: Context, default: str) -> Action:
-    """pip-install the target's requirements file into the venv. It must exist."""
+def requirements_file(adapter: Adapter, target: Target, ctx: Context, default: str) -> str:
     requirements = str(target.params.get("requirements", default))
     if not (Path(ctx.repo) / requirements).is_file():
         raise ContractError(
             f"target {target.name!r} ({adapter.kind}): requirements file {requirements!r} not found;"
             f" add it or set params.requirements")
+    return requirements
+
+
+def install(adapter: Adapter, target: Target, ctx: Context, default: str) -> Action:
+    """pip-install the target's requirements file into the venv. It must exist.
+
+    With QQ_VENDOR_DIR set (a mirror bundle unpacked there), pip installs only from that bundle's
+    `<target>/dists` and never asks a package index."""
+    requirements = requirements_file(adapter, target, ctx, default)
+    offline = []
+    vendor = os.environ.get(VENDOR_ENV)
+    if vendor:
+        dists = Path(vendor).resolve() / target.name / "dists"
+        offline = ["--no-index", "--find-links", str(dists)]
     return adapter.action(target, ctx, "fetch", "install",
                           [VENV_PYTHON, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-                           "-r", requirements], cacheable=False)
+                           *offline, "-r", requirements], cacheable=False)
+
+
+def vendor(adapter: Adapter, target: Target, ctx: Context, default: str) -> list[Action]:
+    """Download every distribution the requirements need, for this interpreter and platform, into
+    {out}/vendor/<target>/dists, and write the licence report beside it (qq-vendor/1)."""
+    requirements = requirements_file(adapter, target, ctx, default)
+    base = f"{{out}}/vendor/{target.name}"
+    download = adapter.action(target, ctx, "vendor", "download",
+                              [VENV_PYTHON, "-m", "pip", "download", "--quiet", "--disable-pip-version-check",
+                               "--dest", f"{base}/dists", "-r", requirements], cacheable=False)
+    report = adapter.action(target, ctx, "vendor", "licenses",
+                            [VENV_PYTHON, "-c", _vendor_python.SCRIPT, f"{base}/dists",
+                             f"{base}/vendor.json", f"{base}/licenses"],
+                            cacheable=False, outputs=(f"{base}/vendor.json",))
+    return [*venv_actions(adapter, target, ctx, "vendor"), download, report]
