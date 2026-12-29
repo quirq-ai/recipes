@@ -1,4 +1,7 @@
 import sys
+from pathlib import Path
+
+import pytest
 from xml.etree import ElementTree as ET
 
 from qqrecipes import runner
@@ -103,3 +106,126 @@ def test_an_output_may_name_the_out_folder(tmp_path):
     r = runner.run(act(["sh", "-c", "mkdir -p \"$0\" && echo d > \"$0/x.digest\"", "{out}/img"],
                        outputs=("{out}/img/x.digest",)), env)
     assert r.ok and r.output_digests["{out}/img/x.digest"].startswith("sha256:")
+
+
+# A command that starts a grandchild, as a helper running docker does. The grandchild notes the
+# SIGTERM it gets, then exits.
+GRANDCHILD = r"""
+import os, signal, subprocess, sys, time
+marker = sys.argv[1]
+child = subprocess.Popen([sys.executable, "-c", '''
+import signal, sys, time
+def on_term(*_):
+    open(sys.argv[1], "w").write("term")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+open(sys.argv[1] + ".pid", "w").write(str(__import__("os").getpid()))
+time.sleep(120)
+''', marker])
+child.wait()
+"""
+
+
+def _alive(pid: int) -> bool:
+    try:
+        import os
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")
+    return not (stat.exists() and stat.read_text().split()[2] == "Z")
+
+
+def _gone(pid: int, seconds: float = 5) -> bool:
+    import time
+    deadline = time.monotonic() + seconds  # a killed process takes a moment to finish exiting
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not _alive(pid)
+
+
+def _wait_for(path: Path, seconds: float = 20) -> None:
+    import time
+    deadline = time.monotonic() + seconds
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def test_a_timeout_stops_the_whole_process_group(tmp_path):
+    marker = tmp_path / "marker"
+    env = runner.Env(repo=tmp_path, out=tmp_path / "out")
+    r = runner.run(act([sys.executable, "-c", GRANDCHILD, str(marker)], timeout_s=2), env)
+    assert r.exit_code == 124
+    assert marker.read_text() == "term"  # the grandchild was asked to stop, not just orphaned
+    assert _gone(int((tmp_path / "marker.pid").read_text()))
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"])
+def test_a_cancel_stops_the_whole_process_group(tmp_path, sig):
+    import os
+    import signal
+    import subprocess
+    import textwrap
+    marker = tmp_path / "marker"
+    # The CLI's own handling: SIGTERM raises SystemExit, SIGINT KeyboardInterrupt.
+    driver = textwrap.dedent(f"""
+        import signal, sys
+        from pathlib import Path
+        from qqrecipes import runner
+        from qqrecipes.contract import Action
+        from qqrecipes import cli
+        for s in cli.CANCEL_SIGNALS:  # as `qqrecipes execute` sets them
+            signal.signal(s, cli._cancelled)
+        a = Action(target="t", capability="build", name="n", input_root_digest="sha256:" + "0" * 64,
+                   argv=(sys.executable, "-c", {GRANDCHILD!r}, {str(marker)!r}))
+        runner.run(a, runner.Env(repo=Path({str(tmp_path)!r}), out=Path({str(tmp_path / 'out')!r})))
+    """)
+    proc = subprocess.Popen([sys.executable, "-c", driver])
+    _wait_for(tmp_path / "marker.pid")
+    grandchild = int((tmp_path / "marker.pid").read_text())
+    proc.send_signal(getattr(signal, sig))  # only the runner's process, as CI or a terminal does
+    proc.wait(timeout=30)
+    assert marker.read_text() == "term"
+    assert _gone(grandchild)
+    del os
+
+
+# A command that ignores TERM and INT, so only the SIGKILL stops it.
+STUBBORN = r"""
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+open(sys.argv[1], "w").write(str(os.getpid()))
+time.sleep(120)
+"""
+
+
+@pytest.mark.parametrize("first, second", [("SIGTERM", "SIGTERM"), ("SIGINT", "SIGTERM"), ("SIGTERM", "SIGHUP")])
+def test_a_second_signal_during_the_grace_period_kills_at_once(tmp_path, first, second):
+    import signal
+    import subprocess
+    import textwrap
+    import time
+    pidfile = tmp_path / "pid"
+    driver = textwrap.dedent(f"""
+        import signal, sys
+        from pathlib import Path
+        from qqrecipes import cli, runner
+        from qqrecipes.contract import Action
+        for s in cli.CANCEL_SIGNALS:
+            signal.signal(s, cli._cancelled)
+        a = Action(target="t", capability="build", name="n", input_root_digest="sha256:" + "0" * 64,
+                   argv=(sys.executable, "-c", {STUBBORN!r}, {str(pidfile)!r}))
+        runner.run(a, runner.Env(repo=Path({str(tmp_path)!r}), out=Path({str(tmp_path / 'out')!r})))
+    """)
+    proc = subprocess.Popen([sys.executable, "-c", driver])
+    _wait_for(pidfile)
+    action = int(pidfile.read_text())
+    proc.send_signal(getattr(signal, first))
+    time.sleep(1.5)
+    assert _alive(action)  # still inside the grace period
+    started = time.monotonic()
+    proc.send_signal(getattr(signal, second))
+    proc.wait(timeout=15)
+    assert time.monotonic() - started < 10  # not the rest of the 20 s grace
+    assert _gone(action)

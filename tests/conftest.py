@@ -38,3 +38,13 @@ def repo(tmp_path: Path) -> Path:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    """`qqrecipes execute` sets handlers for its cancel signals; give each test the runner's own."""
+    import signal
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)}
+    yield
+    for s, h in saved.items():
+        signal.signal(s, h)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -113,11 +114,36 @@ def _cancelled(signum, frame):
     raise SystemExit(128 + signum)  # unwinds through deploy teardown, as Ctrl-C does
 
 
+# A cancelled CI job (TERM), a closed terminal (HUP) and Ctrl-\\ (QUIT) all stop the run the way
+# Ctrl-C does: the running action's process group is stopped and services are torn down.
+CANCEL_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
+def check_out_folder(out: Path, repo: Path) -> None:
+    """Refuse, before anything is written, an output folder that is the repo, holds it, or holds
+    files git tracks: logs and results written there would mix with sources."""
+    if repo == out or repo.is_relative_to(out):
+        raise ContractError(f"--out {out} is or contains the repo; use a folder inside it, such as .qq/out")
+    if not out.is_relative_to(repo):
+        return
+    rel = out.relative_to(repo).as_posix()
+    try:
+        tracked = subprocess.run(["git", "-C", str(repo), "ls-files", "--", f":(literal){rel}"],
+                                 capture_output=True, text=True, check=False).stdout.strip()
+    except FileNotFoundError:
+        tracked = ""
+    if tracked:
+        raise ContractError(f"--out {rel} holds files git tracks; use another folder, such as .qq/out")
+
+
 def cmd_execute(args) -> int:
-    signal.signal(signal.SIGTERM, _cancelled)  # a cancelled CI job still tears services down
+    for sig in CANCEL_SIGNALS:
+        if signal.getsignal(sig) is not signal.SIG_IGN:  # `nohup` ignores HUP on purpose: keep it so
+            signal.signal(sig, _cancelled)
     plans = _plans(args)
     repo = Path(args.repo).resolve()
     out = Path(args.out).resolve() if args.out else repo / ".qq" / "out"
+    check_out_folder(out, repo)
     adapter_dirs = {}
     for p in plans:
         try:

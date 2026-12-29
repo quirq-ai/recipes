@@ -17,6 +17,7 @@ from qqrecipes.contract import ContractError, State
 from qqrecipes.plan import plan
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "container-image"
+BUSYBOX = "busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
 
 
 def docker_works():
@@ -365,3 +366,117 @@ def test_helper_builds_nothing_without_a_daemon(fake, tmp_path):
     p, calls = helper("build", str(out), "img", "Dockerfile", ".", "linux/amd64")
     assert p.returncode != 0 and "daemon is not running" in p.stderr
     assert not any(c["argv"][:2] == ["buildx", "create"] for c in calls)
+
+
+def test_helper_says_plainly_when_docker_is_not_installed(fake, tmp_path):
+    helper, work, out = fake
+    p, _ = helper("build", str(out), "img", "Dockerfile", ".", "linux/amd64", PATH="/nonexistent")
+    assert p.returncode == 2 and "docker is not installed" in p.stderr and "Traceback" not in p.stderr
+
+
+def test_helper_leaves_the_whole_out_folder_out_of_the_context(fake):
+    helper, work, out = fake
+    results = work / "results" / "image"
+    p, calls = helper("build", str(results), "img", "Dockerfile", ".", "linux/amd64")
+    assert p.returncode == 0, p.stderr
+    (b,) = builds(calls)
+    assert "results" in b["ignore"].splitlines()  # logs and results.json too, not just image/
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
+def test_helper_cancel_stops_the_build_and_removes_its_temp_folder(fake, tmp_path, sig):
+    import os
+    import signal
+    import time
+    helper, work, out = fake
+    script = tmp_path / "bin" / "docker"
+    # The stand-in build notes a SIGTERM (as buildx stops on one), then exits.
+    script.write_text(FAKE_DOCKER.replace(
+        'if args[:2] == ["buildx", "build"]:',
+        'if args[:2] == ["buildx", "build"]:\n'
+        '    import signal, time\n'
+        '    signal.signal(signal.SIGTERM, lambda *a: (Path(os.environ["FAKE_PID"] + ".term").write_text("term"), sys.exit(0)))\n'
+        '    Path(os.environ["FAKE_PID"]).write_text(str(os.getpid()))\n'
+        '    time.sleep(60)\n'
+        'if False:'))
+    pidfile = tmp_path / "build.pid"
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "FAKE_DOCKER_LOG": str(tmp_path / "l"),
+           "FAKE_DIGEST": D1, "FAKE_PUSH_DIGEST": D1, "FAKE_PID": str(pidfile), "TMPDIR": str(tmp_path / "tmp")}
+    (tmp_path / "tmp").mkdir()
+    # Its own session, so the signal reaches the helper alone and the helper must pass it on.
+    proc = subprocess.Popen([sys.executable, str(HELPER_PY), "build", str(out), "img", "Dockerfile", ".",
+                             "linux/amd64"], env=env, cwd=work, start_new_session=True)
+    deadline = time.monotonic() + 20
+    while not pidfile.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    proc.send_signal(getattr(signal, sig))
+    assert proc.wait(timeout=20) == 128 + getattr(signal, sig)
+    assert (tmp_path / "build.pid.term").read_text() == "term"  # the build was told to stop
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+def init_git(work):
+    subprocess.run(["git", "init", "-q", str(work)], check=True)
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+
+
+@pytest.mark.parametrize("out_rel, message", [
+    (".", "is the build context"),
+    ("!res", "read as a pattern"),
+    ("#out", "read as a pattern"),
+    ("res[1]", "read as a pattern"),
+    ("b\\s", "read as a pattern"),
+    ("with space", "read as a pattern"),
+    ("src", "holds files git tracks"),
+])
+def test_helper_refuses_an_output_folder_it_cannot_leave_out_safely(fake, out_rel, message):
+    helper, work, out = fake
+    (work / "src").mkdir()
+    (work / "src" / "main.py").write_text("x = 1\n")
+    init_git(work)
+    p, calls = helper("build", str(work / out_rel / "image"), "img", "Dockerfile", ".", "linux/amd64")
+    assert p.returncode == 2 and message in p.stderr, p.stderr
+    assert not builds(calls)
+
+
+def test_helper_accepts_a_plain_untracked_output_folder(fake):
+    helper, work, out = fake
+    init_git(work)
+    p, calls = helper("build", str(work / "results" / "image"), "img", "Dockerfile", ".", "linux/amd64")
+    assert p.returncode == 0, p.stderr
+    assert "results" in builds(calls)[0]["ignore"].splitlines()
+
+
+@needs_docker
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
+def test_cancelling_qqrecipes_stops_the_build(tmp_path, sig):
+    import os
+    import signal
+    import time
+    work = tmp_path / "repo"
+    (work / "infra").mkdir(parents=True)
+    (work / "Dockerfile").write_text(f"FROM {BUSYBOX}\nRUN sleep 30 # {tmp_path.name}\n")
+    (work / "infra" / "repo.toml").write_text(textwrap.dedent("""\
+        schema = "quirq-repo/1"
+        [qq]
+        version = "0.1.0"
+        [[targets]]
+        name = "img"
+        kind = "container-image"
+        srcs = ["Dockerfile"]
+        """))
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    proc = subprocess.Popen([sys.executable, "-m", "qqrecipes.cli", "execute", "build", "--repo", str(work)],
+                            env={**os.environ, "TMPDIR": str(tmp)})
+    log = work / ".qq" / "out" / "logs" / "img.build.image.log"
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline and not (log.exists() and "sleep 30" in log.read_text()):
+        time.sleep(0.2)
+    assert log.exists() and "sleep 30" in log.read_text(), "the build never reached its sleep"
+    proc.send_signal(getattr(signal, sig))  # qqrecipes alone, as a CI cancel or Ctrl-C does
+    proc.wait(timeout=60)
+    time.sleep(1)
+    builds = subprocess.run(["pgrep", "-f", f"buildx build .*{work}"], capture_output=True, text=True).stdout
+    assert builds.strip() == "", "a docker buildx build outlived the cancel"
+    assert list(tmp.iterdir()) == []

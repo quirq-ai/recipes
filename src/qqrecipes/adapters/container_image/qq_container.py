@@ -28,6 +28,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -47,9 +48,30 @@ def die(msg: str, code: int = 2):
     sys.exit(code)
 
 
+class Cancelled(SystemExit):
+    """TERM or INT: unwind, so a running child is stopped and temporary folders are removed."""
+
+
+def _cancel(signum, _frame):
+    raise Cancelled(128 + signum)
+
+
 def run(argv: list[str], **kw) -> subprocess.CompletedProcess:
     print("+ " + " ".join(argv), flush=True)
-    return subprocess.run(argv, check=False, **kw)
+    try:
+        child = subprocess.Popen(argv, **kw)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(argv, 127)  # the tool is not installed
+    try:
+        return subprocess.CompletedProcess(argv, child.wait())
+    except BaseException:
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        raise
 
 
 def need(argv: list[str], what: str):
@@ -73,10 +95,42 @@ def ensure_builder():
 
 
 def source_date_epoch(context: Path) -> str:
-    p = subprocess.run(["git", "-C", str(context), "log", "-1", "--format=%ct"],
-                       capture_output=True, text=True, check=False)
+    try:
+        p = subprocess.run(["git", "-C", str(context), "log", "-1", "--format=%ct"],
+                           capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return "0"  # no git: timestamps are 0
     t = p.stdout.strip()
     return t if p.returncode == 0 and t.isdigit() else "0"
+
+
+SAFE_RULE = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9._-]*(/[A-Za-z0-9_.][A-Za-z0-9._-]*)*")
+
+
+def out_in_context(out_root: Path, context: Path) -> str | None:
+    """The output folder's path inside the build context, or None when it is outside.
+
+    Refused, rather than escaped: the context itself (nothing could be left out), a name an ignore
+    rule would read as a pattern (`!`, `#`, `*`, `[`, `\\`, spaces...), and a folder holding files
+    git tracks (leaving it out would drop sources from the image)."""
+    try:
+        rel = out_root.resolve().relative_to(context.resolve()).as_posix()
+    except ValueError:
+        return None
+    if rel == ".":
+        die(f"the output folder {out_root} is the build context; use a folder inside it, such as .qq/out")
+    if not SAFE_RULE.fullmatch(rel):
+        die(f"the output folder {rel!r} has characters an ignore rule would read as a pattern;"
+            " use letters, digits, '.', '_', '-' and '/'")
+    try:
+        tracked = subprocess.run(["git", "-C", str(context), "ls-files", "--", rel],
+                                 capture_output=True, text=True, check=False).stdout.strip()
+    except FileNotFoundError:
+        tracked = ""
+    if tracked:
+        die(f"the output folder {rel!r} holds files git tracks; leaving it out would drop them from"
+            " the image. Use another folder, such as .qq/out")
+    return rel
 
 
 def ignore_file(dockerfile: Path, context: Path, out: Path, workdir: Path) -> Path:
@@ -87,10 +141,9 @@ def ignore_file(dockerfile: Path, context: Path, out: Path, workdir: Path) -> Pa
     base = own if own.is_file() else context / ".dockerignore"
     rules = base.read_text() if base.is_file() else ""
     extra = [".qq", "**/.qq"]
-    try:
-        extra.append(out.resolve().relative_to(context.resolve()).as_posix())
-    except ValueError:
-        pass  # the output folder is outside the context
+    rel = out_in_context(out.parent, context)  # OUT is {out}/image: leave out the whole {out}
+    if rel is not None:
+        extra.append(rel)
     copy = workdir / "Dockerfile"
     copy.write_bytes(dockerfile.read_bytes())
     (workdir / "Dockerfile.dockerignore").write_text(rules.rstrip("\n") + "\n" + "\n".join(extra) + "\n")
@@ -260,9 +313,11 @@ def main(argv: list[str]) -> None:
         die(f"{mode} takes {shapes[mode]} arguments, got {len(args)}")
     preflight()
     out, tag = Path(args[0]), args[1]
-    if mode == "serve":
+    if mode == "serve":  # serve has its own handler, which stops the container
         cmd_serve(out, tag, args[2], args[3])
         return
+    signal.signal(signal.SIGTERM, _cancel)
+    signal.signal(signal.SIGINT, _cancel)
     ensure_builder()
     dockerfile, context = Path(args[2]), Path(args[3])
     if not dockerfile.is_file():
