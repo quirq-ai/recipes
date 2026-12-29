@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from qqrecipes import cli, loader
 
@@ -79,3 +80,44 @@ def test_execute_accepts_an_untracked_output_folder(repo, monkeypatch):
     assert cli.main(["execute", "build", "--repo", str(repo), "--out", str(repo / "results"),
                      "--target", "app"]) == 0
     assert (repo / "results" / "results.json").exists()
+
+
+def test_execute_keeps_an_ignored_hangup_as_nohup_sets_it(repo, monkeypatch):
+    import signal
+    use_fake(monkeypatch)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    assert cli.main(["execute", "build", "--repo", str(repo), "--target", "app"]) == 0
+    assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    assert signal.getsignal(signal.SIGTERM) is cli._cancelled
+
+
+def test_nohup_qqrecipes_survives_a_hangup(repo, tmp_path):
+    import signal
+    import sys
+    import textwrap
+    import time
+    # The build sleeps, then writes its output; a HUP to qqrecipes (a closed terminal) must not stop it.
+    text = (repo / "infra/repo.toml").read_text().replace(
+        'srcs = ["a.txt"]', 'srcs = ["a.txt"]\nparams = { build = "sleep 2 && echo ok > built" }')
+    (repo / "infra/repo.toml").write_text(text)
+    driver = textwrap.dedent(f"""
+        import signal, sys
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)  # what nohup does before it starts the program
+        sys.path.insert(0, {str(Path(__file__).parent)!r})
+        from qqrecipes import cli, loader
+        loader.PACKAGE = "fake_adapters"
+        sys.exit(cli.main(["execute", "build", "--repo", {str(repo)!r}, "--target", "app"]))
+    """)
+    proc = subprocess.Popen([sys.executable, "-c", driver])
+    time.sleep(1.0)
+    proc.send_signal(signal.SIGHUP)
+    assert proc.wait(timeout=30) == 0
+    assert (repo / "built").read_text() == "ok\n"
+
+
+def test_execute_reads_the_output_folder_name_literally(repo, monkeypatch):
+    use_fake(monkeypatch)
+    (repo / "results.txt").write_text("tracked\n")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    assert cli.main(["execute", "build", "--repo", str(repo), "--out", str(repo / "res*"), "--target", "app"]) == 0

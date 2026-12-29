@@ -128,7 +128,7 @@ def check_out_folder(out: Path, repo: Path) -> None:
         return
     rel = out.relative_to(repo).as_posix()
     try:
-        tracked = subprocess.run(["git", "-C", str(repo), "ls-files", "--", rel],
+        tracked = subprocess.run(["git", "-C", str(repo), "ls-files", "--", f":(literal){rel}"],
                                  capture_output=True, text=True, check=False).stdout.strip()
     except FileNotFoundError:
         tracked = ""
@@ -138,7 +138,8 @@ def check_out_folder(out: Path, repo: Path) -> None:
 
 def cmd_execute(args) -> int:
     for sig in CANCEL_SIGNALS:
-        signal.signal(sig, _cancelled)
+        if signal.getsignal(sig) is not signal.SIG_IGN:  # `nohup` ignores HUP on purpose: keep it so
+            signal.signal(sig, _cancelled)
     plans = _plans(args)
     repo = Path(args.repo).resolve()
     out = Path(args.out).resolve() if args.out else repo / ".qq" / "out"
