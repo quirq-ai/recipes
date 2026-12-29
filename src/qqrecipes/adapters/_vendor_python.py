@@ -5,7 +5,8 @@ For every distribution it writes one entry to REPORT (JSON, `qq-vendor/1`): name
 source (`index`, or `vcs` for a git dependency, which a mirror leaves out and a build fetches from
 its own repo at the pinned commit), the
 licence as an SPDX expression when the metadata says it plainly (License-Expression, else the
-`License ::` classifiers), the artifact file, and the licence files copied under LICENCE_DIR. A
+`License ::` classifiers), every licence statement as written (`license_statements`: field and
+value), the artifact file, and the licence files copied under LICENCE_DIR. A
 licence it cannot read is null, never guessed: the mirror leaves such a package out.
 """
 
@@ -40,6 +41,18 @@ def spdx(meta):
     if found:
         return " OR ".join(sorted(set(found)))  # classifiers list choices; any one allowed is enough
     return None
+def statements(meta):
+    # Every licence statement in the metadata, as written, so a mirror can judge how plainly the
+    # licence is stated (a long `License:` text is cut, never interpreted).
+    out = []
+    for field in ("License-Expression", "License"):
+        value = (meta.get(field) or "").strip()
+        if value:
+            out.append({"field": field, "value": value[:200]})
+    for c in meta.get_all("Classifier") or []:
+        if c.startswith("License :: "):
+            out.append({"field": "Classifier", "value": c.strip()})
+    return out
 def is_licence(path):
     base = os.path.basename(path).lower()
     return base.startswith(LICENCE_NAMES) or "/licenses/" in path.lower() or "/licences/" in path.lower()
@@ -100,6 +113,7 @@ for f in sorted(os.listdir(dist_dir)):
         version = f[:-len(".zip")].rsplit("-", 1)[-1]
     entries.append({"name": name, "version": version, "source": source,
                     "license": spdx(meta) if meta_text else None,
+                    "license_statements": statements(meta) if meta_text else [],
                     "files": [os.path.relpath(p, os.path.dirname(report))], "license_files": copied})
 with open(report, "w") as h:
     json.dump({"schema": "qq-vendor/1", "packages": entries}, h, indent=2)

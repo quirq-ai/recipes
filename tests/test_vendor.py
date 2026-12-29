@@ -91,6 +91,9 @@ def test_vendor_then_offline_fetch(repo, tmp_path, monkeypatch):
     assert by_name["qqmit"]["license"] == "MIT"
     assert by_name["qqclassic"]["license"] == "Apache-2.0"
     assert by_name["qqunknown"]["license"] is None  # never guessed
+    # Every statement as written, so the mirror can judge it: the classifier names no version.
+    assert by_name["qqclassic"]["license_statements"] == [
+        {"field": "Classifier", "value": "License :: OSI Approved :: Apache Software License"}]
     assert {p["source"] for p in report["packages"]} == {"index"}
     assert by_name["qqmit"]["files"] == ["dists/qqmit-1.0-py3-none-any.whl"]
     (lic,) = by_name["qqmit"]["license_files"]
@@ -120,4 +123,4 @@ def test_a_git_dependency_is_marked_vcs(tmp_path):
                    check=True)
     (entry,) = json.loads(report.read_text())["packages"]
     assert entry == {"name": "own-tool", "version": "0.2.0", "source": "vcs", "license": None,
-                     "files": ["dists/own-tool-0.2.0.zip"], "license_files": []}
+                     "license_statements": [], "files": ["dists/own-tool-0.2.0.zip"], "license_files": []}
