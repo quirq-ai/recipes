@@ -91,6 +91,7 @@ def test_vendor_then_offline_fetch(repo, tmp_path, monkeypatch):
     assert by_name["qqmit"]["license"] == "MIT"
     assert by_name["qqclassic"]["license"] == "Apache-2.0"
     assert by_name["qqunknown"]["license"] is None  # never guessed
+    assert {p["source"] for p in report["packages"]} == {"index"}
     assert by_name["qqmit"]["files"] == ["dists/qqmit-1.0-py3-none-any.whl"]
     (lic,) = by_name["qqmit"]["license_files"]
     assert (base / lic).read_text() == "MIT text\n"
@@ -103,3 +104,20 @@ def test_vendor_then_offline_fetch(repo, tmp_path, monkeypatch):
     venv_python = repo / ".qq" / "venv" / "bin" / "python"
     import subprocess
     assert subprocess.run([str(venv_python), "-c", "import qqmit, qqclassic, qqunknown"]).returncode == 0
+
+
+def test_a_git_dependency_is_marked_vcs(tmp_path):
+    import subprocess
+    import sys
+    from qqrecipes.adapters import _vendor_python
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    with zipfile.ZipFile(dists / "own-tool-0.2.0.zip", "w") as z:
+        z.writestr("own-tool/.git/HEAD", "ref: refs/heads/main\n")
+        z.writestr("own-tool/README.md", "x\n")
+    report = tmp_path / "vendor.json"
+    subprocess.run([sys.executable, "-c", _vendor_python.SCRIPT, str(dists), str(report), str(tmp_path / "lic")],
+                   check=True)
+    (entry,) = json.loads(report.read_text())["packages"]
+    assert entry == {"name": "own-tool", "version": "0.2.0", "source": "vcs", "license": None,
+                     "files": ["dists/own-tool-0.2.0.zip"], "license_files": []}

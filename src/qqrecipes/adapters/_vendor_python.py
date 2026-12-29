@@ -1,7 +1,9 @@
 """Licence report for a folder of Python distributions (wheels and sdists), run by `vendor` with
 the target's own interpreter: `python -c SCRIPT DIST_DIR REPORT LICENCE_DIR`.
 
-For every distribution it writes one entry to REPORT (JSON, `qq-vendor/1`): name, version, the
+For every distribution it writes one entry to REPORT (JSON, `qq-vendor/1`): name, version, its
+source (`index`, or `vcs` for a git dependency, which a mirror leaves out and a build fetches from
+its own repo at the pinned commit), the
 licence as an SPDX expression when the metadata says it plainly (License-Expression, else the
 `License ::` classifiers), the artifact file, and the licence files copied under LICENCE_DIR. A
 licence it cannot read is null, never guessed: the mirror leaves such a package out.
@@ -44,7 +46,7 @@ def is_licence(path):
 entries = []
 for f in sorted(os.listdir(dist_dir)):
     p = os.path.join(dist_dir, f)
-    meta_text, licences = None, {}
+    meta_text, licences, source = None, {}, "index"
     try:
         if f.endswith(".whl"):
             with zipfile.ZipFile(p) as z:
@@ -66,6 +68,8 @@ for f in sorted(os.listdir(dist_dir)):
                         licences[m.name] = t.extractfile(m).read()
         elif f.endswith(".zip"):  # an sdist as a zip
             with zipfile.ZipFile(p) as z:
+                if any("/.git/" in n for n in z.namelist()):
+                    source = "vcs"  # pip packs a git dependency's checkout as a zip
                 for n in z.namelist():
                     parts = n.split("/")
                     if len(parts) != 2 or not parts[1]:
@@ -77,7 +81,8 @@ for f in sorted(os.listdir(dist_dir)):
         else:
             continue
     except (OSError, zipfile.BadZipFile, tarfile.TarError) as e:
-        entries.append({"name": f, "version": None, "license": None, "files": [f], "license_files": [],
+        entries.append({"name": f, "version": None, "source": "index", "license": None, "files": [f],
+                        "license_files": [],
                         "note": f"could not read: {e}"})
         continue
     meta = email.parser.Parser().parsestr(meta_text or "")
@@ -90,7 +95,11 @@ for f in sorted(os.listdir(dist_dir)):
         with open(out, "wb") as h:
             h.write(data)
         copied.append(os.path.relpath(out, os.path.dirname(report)))
-    entries.append({"name": name, "version": version, "license": spdx(meta) if meta_text else None,
+    if source == "vcs" and not meta_text:
+        name = f[:-len(".zip")].rsplit("-", 1)[0]
+        version = f[:-len(".zip")].rsplit("-", 1)[-1]
+    entries.append({"name": name, "version": version, "source": source,
+                    "license": spdx(meta) if meta_text else None,
                     "files": [os.path.relpath(p, os.path.dirname(report))], "license_files": copied})
 with open(report, "w") as h:
     json.dump({"schema": "qq-vendor/1", "packages": entries}, h, indent=2)

@@ -17,11 +17,12 @@ them. As there, the core says *what* to do with a target and the recipe says *ho
   capability it does not implement is a declared state, not an error: a docs site simply has no `test`.
 - **`vendor` (V1-SYN-01, optional).** Downloads a target's dependencies into
   `{out}/vendor/<target>/`, with their licence files and a `vendor.json` report (`qq-vendor/1`: per
-  package its name, version, SPDX licence or null when the metadata does not say it plainly, its
+  package its name, version, source (`index`, or `vcs` for a git dependency), SPDX licence or null when the metadata does not say it plainly, its
   files and its licence files). It runs alone, without `fetch` or `build`. quirq-ai/sync builds the
   mirror bundle from it and leaves out, and lists, every package whose licence is not on the
   allowlist. With `QQ_VENDOR_DIR` set to an unpacked bundle, `fetch` installs from it alone and asks
-  no package index. infra-config's `kinds.toml` need not list `vendor`; `check-kinds` notes it.
+  no package index. A git dependency is never mirrored: a build fetches it from its own repo at
+  the pinned commit, so a build with the registries blocked still needs GitHub for it. infra-config's `kinds.toml` need not list `vendor`; `check-kinds` notes it.
 - A capability turns a target into **actions**, shaped like the REAPI `Action`: a command, an input
   root digest, platform properties and an environment, producing output digests, an exit code and
   test results (JUnit XML). The same action runs locally, on a GitHub Actions runner, or later on a
