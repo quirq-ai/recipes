@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import time
 from collections.abc import Mapping
@@ -102,14 +103,22 @@ def run(action: Action, env: Env) -> ActionResult:
     started = time.monotonic()
     with open(log, "wb") as f:
         try:
-            code = subprocess.run(argv, cwd=cwd, env=environ, stdout=f, stderr=subprocess.STDOUT,
-                                  timeout=action.timeout_s, check=False).returncode
-        except subprocess.TimeoutExpired:
-            f.write(f"\nqq: timed out after {action.timeout_s}s\n".encode())
-            code = 124
+            # Its own process group, so a cancel or timeout reaches everything it started.
+            child = subprocess.Popen(argv, cwd=cwd, env=environ, stdout=f, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
         except OSError as e:
             f.write(f"\nqq: could not start {argv[0]!r}: {e.strerror or e}\n".encode())
             code = 127
+        else:
+            try:
+                code = child.wait(timeout=action.timeout_s)
+            except subprocess.TimeoutExpired:
+                stop_group(child)
+                f.write(f"\nqq: timed out after {action.timeout_s}s\n".encode())
+                code = 124
+            except BaseException:  # cancelled (SIGTERM through the CLI's handler, or Ctrl-C)
+                stop_group(child)
+                raise
     duration = time.monotonic() - started
     # An output may name {out}, like the argv; it is keyed by the name the action declares.
     outputs = {o: digest.path_digest(cwd / env.resolve(o, action.target)) for o in action.outputs}
@@ -118,6 +127,26 @@ def run(action: Action, env: Env) -> ActionResult:
         junit = write_junit(action, code, duration, log, out / "junit" / f"{slug(action)}.xml")
     return ActionResult(action.digest(), code, duration, outputs, junit, log,
                         cacheable=action.cacheable and env.used_pinned_toolchains(action))
+
+
+STOP_GRACE_S = 20.0  # longer than a helper's own clean-up, so it can stop what it started
+
+
+def stop_group(child: subprocess.Popen, grace_s: float = STOP_GRACE_S) -> None:
+    """SIGTERM the child's process group, wait for the leader, then SIGKILL whatever is left."""
+    def signal_group(sig):
+        try:
+            os.killpg(child.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    signal_group(signal.SIGTERM)
+    try:
+        child.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        pass
+    signal_group(signal.SIGKILL)
+    child.wait()
 
 
 def junit_path(action: Action, env: Env) -> Path | None:

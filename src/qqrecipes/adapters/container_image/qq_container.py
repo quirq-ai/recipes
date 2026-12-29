@@ -28,6 +28,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -103,6 +104,35 @@ def source_date_epoch(context: Path) -> str:
     return t if p.returncode == 0 and t.isdigit() else "0"
 
 
+SAFE_RULE = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9._-]*(/[A-Za-z0-9_.][A-Za-z0-9._-]*)*")
+
+
+def out_in_context(out_root: Path, context: Path) -> str | None:
+    """The output folder's path inside the build context, or None when it is outside.
+
+    Refused, rather than escaped: the context itself (nothing could be left out), a name an ignore
+    rule would read as a pattern (`!`, `#`, `*`, `[`, `\\`, spaces...), and a folder holding files
+    git tracks (leaving it out would drop sources from the image)."""
+    try:
+        rel = out_root.resolve().relative_to(context.resolve()).as_posix()
+    except ValueError:
+        return None
+    if rel == ".":
+        die(f"the output folder {out_root} is the build context; use a folder inside it, such as .qq/out")
+    if not SAFE_RULE.fullmatch(rel):
+        die(f"the output folder {rel!r} has characters an ignore rule would read as a pattern;"
+            " use letters, digits, '.', '_', '-' and '/'")
+    try:
+        tracked = subprocess.run(["git", "-C", str(context), "ls-files", "--", rel],
+                                 capture_output=True, text=True, check=False).stdout.strip()
+    except FileNotFoundError:
+        tracked = ""
+    if tracked:
+        die(f"the output folder {rel!r} holds files git tracks; leaving it out would drop them from"
+            " the image. Use another folder, such as .qq/out")
+    return rel
+
+
 def ignore_file(dockerfile: Path, context: Path, out: Path, workdir: Path) -> Path:
     """A copy of the Dockerfile with a Dockerfile-specific ignore file that also leaves out .qq
     and the output folder. BuildKit reads <Dockerfile>.dockerignore next to the file it builds,
@@ -111,11 +141,9 @@ def ignore_file(dockerfile: Path, context: Path, out: Path, workdir: Path) -> Pa
     base = own if own.is_file() else context / ".dockerignore"
     rules = base.read_text() if base.is_file() else ""
     extra = [".qq", "**/.qq"]
-    try:
-        # OUT is {out}/image: leave out the whole {out} folder, with its logs and results.
-        extra.append(out.parent.resolve().relative_to(context.resolve()).as_posix())
-    except ValueError:
-        pass  # the output folder is outside the context
+    rel = out_in_context(out.parent, context)  # OUT is {out}/image: leave out the whole {out}
+    if rel is not None:
+        extra.append(rel)
     copy = workdir / "Dockerfile"
     copy.write_bytes(dockerfile.read_bytes())
     (workdir / "Dockerfile.dockerignore").write_text(rules.rstrip("\n") + "\n" + "\n".join(extra) + "\n")
