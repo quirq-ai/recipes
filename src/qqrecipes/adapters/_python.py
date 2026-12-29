@@ -80,20 +80,26 @@ def requirements_file(adapter: Adapter, target: Target, ctx: Context, default: s
     return requirements
 
 
-def install(adapter: Adapter, target: Target, ctx: Context, default: str) -> Action:
+def install(adapter: Adapter, target: Target, ctx: Context, default: str) -> list[Action]:
     """pip-install the target's requirements file into the venv. It must exist.
 
     With QQ_VENDOR_DIR set (a mirror bundle unpacked there), pip installs only from that bundle's
-    `<target>/dists` and never asks a package index."""
+    `<target>/dists`: no index (`--no-index`), no PIP_* settings or config files (`--isolated`, so a
+    PIP_FIND_LINKS cannot add a source), and a check first that the requirements name no other
+    download source (a --find-links URL or a direct archive URL; a git URL is allowed)."""
     requirements = requirements_file(adapter, target, ctx, default)
-    offline = []
     vendor = os.environ.get(VENDOR_ENV)
-    if vendor:
-        dists = Path(vendor).resolve() / target.name / "dists"
-        offline = ["--no-index", "--find-links", str(dists)]
-    return adapter.action(target, ctx, "fetch", "install",
-                          [VENV_PYTHON, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-                           *offline, "-r", requirements], cacheable=False)
+    if not vendor:
+        return [adapter.action(target, ctx, "fetch", "install",
+                               [VENV_PYTHON, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                                "-r", requirements], cacheable=False)]
+    dists = Path(vendor).resolve() / target.name / "dists"
+    check = adapter.action(target, ctx, "fetch", "offline-check",
+                           [VENV_PYTHON, "-c", _vendor_python.OFFLINE_CHECK, requirements], cacheable=False)
+    return [check, adapter.action(target, ctx, "fetch", "install",
+                                  [VENV_PYTHON, "-m", "pip", "--isolated", "install", "--quiet",
+                                   "--disable-pip-version-check", "--no-index", "--find-links", str(dists),
+                                   "-r", requirements], cacheable=False)]
 
 
 def vendor(adapter: Adapter, target: Target, ctx: Context, default: str) -> list[Action]:
@@ -102,6 +108,9 @@ def vendor(adapter: Adapter, target: Target, ctx: Context, default: str) -> list
     (an offline install builds those), and write the licence report beside it (qq-vendor/1)."""
     requirements = requirements_file(adapter, target, ctx, default)
     base = f"{{out}}/vendor/{target.name}"
+    clean = adapter.action(target, ctx, "vendor", "clean",
+                           [VENV_PYTHON, "-c", _vendor_python.CLEAN, f"{base}/dists", f"{base}/licenses"],
+                           cacheable=False)
     download = adapter.action(target, ctx, "vendor", "download",
                               [VENV_PYTHON, "-m", "pip", "download", "--quiet", "--disable-pip-version-check",
                                "--dest", f"{base}/dists", "-r", requirements], cacheable=False)
@@ -115,4 +124,4 @@ def vendor(adapter: Adapter, target: Target, ctx: Context, default: str) -> list
                             [VENV_PYTHON, "-c", _vendor_python.SCRIPT, f"{base}/dists",
                              f"{base}/vendor.json", f"{base}/licenses"],
                             cacheable=False, outputs=(f"{base}/vendor.json",))
-    return [*venv_actions(adapter, target, ctx, "vendor"), download, scan, build_deps, report]
+    return [*venv_actions(adapter, target, ctx, "vendor"), clean, download, scan, build_deps, report]
