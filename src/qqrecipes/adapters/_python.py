@@ -84,9 +84,10 @@ def install(adapter: Adapter, target: Target, ctx: Context, default: str) -> lis
     """pip-install the target's requirements file into the venv. It must exist.
 
     With QQ_VENDOR_DIR set (a mirror bundle unpacked there), pip installs only from that bundle's
-    `<target>/dists`: no index (`--no-index`), no PIP_* settings or config files (`--isolated`, so a
-    PIP_FIND_LINKS cannot add a source), and a check first that the requirements name no other
-    download source (a --find-links URL or a direct archive URL; a git URL is allowed)."""
+    `<target>/dists`: no index (`--no-index`), no cache, no PIP_* settings or config files
+    (`--isolated`, and PIP_CONFIG_FILE/PIP_FIND_LINKS set for the backend-installing pip it starts),
+    and a check first, with pip's own requirements parser, that neither the requirements nor the
+    bundle's packages name another download source (a link that is not git or a local file)."""
     requirements = requirements_file(adapter, target, ctx, default)
     vendor = os.environ.get(VENDOR_ENV)
     if not vendor:
@@ -95,11 +96,15 @@ def install(adapter: Adapter, target: Target, ctx: Context, default: str) -> lis
                                 "-r", requirements], cacheable=False)]
     dists = Path(vendor).resolve() / target.name / "dists"
     check = adapter.action(target, ctx, "fetch", "offline-check",
-                           [VENV_PYTHON, "-c", _vendor_python.OFFLINE_CHECK, requirements], cacheable=False)
+                           [VENV_PYTHON, "-c", _vendor_python.OFFLINE_CHECK, requirements, str(dists)],
+                           cacheable=False)
     return [check, adapter.action(target, ctx, "fetch", "install",
                                   [VENV_PYTHON, "-m", "pip", "--isolated", "install", "--quiet",
-                                   "--disable-pip-version-check", "--no-index", "--find-links", str(dists),
-                                   "-r", requirements], cacheable=False)]
+                                   "--disable-pip-version-check", "--no-cache-dir", "--no-index",
+                                   "--find-links", str(dists), "-r", requirements],
+                                  # --isolated does not reach the pip that installs build backends: these do.
+                                  env={"PIP_CONFIG_FILE": os.devnull, "PIP_FIND_LINKS": ""},
+                                  cacheable=False)]
 
 
 def vendor(adapter: Adapter, target: Target, ctx: Context, default: str) -> list[Action]:

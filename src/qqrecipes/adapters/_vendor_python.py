@@ -23,7 +23,6 @@ git repo: a `--find-links` URL or a direct archive URL.
 SCRIPT = r'''
 import email.parser, hashlib, json, os, re, sys, tarfile, zipfile
 dist_dir, report, lic_dir = sys.argv[1:4]
-lic_root = os.path.realpath(lic_dir)
 CLASSIFIERS = {
     "MIT License": "MIT", "BSD License": None, "Apache Software License": "Apache-2.0",
     "ISC License (ISCL)": "ISC", "Python Software Foundation License": "PSF-2.0",
@@ -105,36 +104,103 @@ def read_wheel(p):
             raise ValueError(f"{len(metas)} top-level *.dist-info/METADATA files, expected 1")
         top = metas[0].split("/")[0]
         meta_text = z.read(metas[0]).decode("utf-8", "replace")
-        licences = {}
+        licences, extra = {}, new_extra()
         for n in names:
             parts = n.split("/")
-            if parts[0] == top and len(parts) >= 2 and parts[-1] and n != metas[0] and is_licence(parts[1:]):
-                licences["/".join(parts[1:])] = z.read(n)
-        return meta_text, licences, False
+            if not parts[-1] or any(x in ("", ".", "..") for x in parts) or n == metas[0]:
+                continue
+            if parts[0] == top and len(parts) >= 2:
+                if len(parts) >= 3 and parts[1] == "sboms":
+                    extra["sboms"]["/".join(parts[1:])] = z.read(n)
+                elif is_licence(parts[1:]):
+                    licences["/".join(parts[1:])] = z.read(n)
+            else:
+                note_inner(extra, parts, lambda n=n: z.read(n))
+        return meta_text, licences, False, extra
+COMPILED = re.compile(r"\.(so(\.[0-9.]+)?|pyd|dylib|dll)$", re.I)
+def new_extra():
+    return {"nested_licences": {}, "nested_metadata": [], "sboms": {}, "compiled": []}
+def note_inner(extra, parts, read):
+    # What a distribution carries for other projects: their licence files and metadata (vendored
+    # packages) and compiled libraries, so a reviewer can see what the top-level licence does not say.
+    path = "/".join(parts)
+    if COMPILED.search(parts[-1]):
+        extra["compiled"].append(path)
+    elif parts[-1] in ("METADATA", "PKG-INFO") and len(parts) >= 2:
+        meta = email.parser.Parser().parsestr(read().decode("utf-8", "replace"))
+        extra["nested_metadata"].append({"path": path, "name": meta.get("Name"), "version": meta.get("Version"),
+                                         "license_statements": statements(meta)})
+    elif is_licence(parts[1:] if len(parts) > 1 else parts):
+        extra["nested_licences"][path] = read()
+def sbom_licences(data):
+    # Licence ids and names an SBOM (CycloneDX or SPDX JSON) states, as written.
+    found = set()
+    try:
+        doc = json.loads(data)
+    except ValueError:
+        return ["(unreadable SBOM)"]
+    def licences_of(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k in ("licenseConcluded", "licenseDeclared") and isinstance(v, str):
+                    found.add(v)
+                elif k == "licenses" and isinstance(v, list):
+                    for item in v:
+                        lic = item.get("license", item) if isinstance(item, dict) else {}
+                        for key in ("id", "name", "expression"):
+                            if isinstance(lic, dict) and isinstance(lic.get(key), str):
+                                found.add(lic[key])
+                        if isinstance(item, dict) and isinstance(item.get("expression"), str):
+                            found.add(item["expression"])
+                else:
+                    licences_of(v)
+        elif isinstance(x, list):
+            for v in x:
+                licences_of(v)
+    licences_of(doc)
+    return sorted(found)
 def read_sdist(p, f):
     meta_text, licences, vcs = None, {}, False
     if f.endswith(".zip"):
         with zipfile.ZipFile(p) as z:
             vcs = any("/.git/" in n for n in z.namelist())  # pip packs a git dependency's checkout as a zip
             items = [(n, (lambda n=n: z.read(n))) for n in z.namelist() if not n.endswith("/")]
-            return scan_sdist(items) + (vcs,)
+            meta_text, licences, extra = scan_sdist(items)
+            return meta_text, licences, vcs, extra
     with tarfile.open(p) as t:
         items = [(m.name, (lambda m=m: t.extractfile(m).read())) for m in t.getmembers() if m.isfile()]
-        return scan_sdist(items) + (False,)
+        meta_text, licences, extra = scan_sdist(items)
+        return meta_text, licences, False, extra
 def scan_sdist(items):
-    meta_text, licences = None, {}
+    # Exactly one top folder, and at most one PKG-INFO directly in it: anything else is unreadable.
+    tops = {n.split("/")[0] for n, _ in items}
+    if len(tops) != 1 or any(len(n.split("/")) < 2 for n, _ in items):
+        raise ValueError(f"{len(tops)} top-level folders or files at the top, expected one folder")
+    infos = [read for n, read in items if n.count("/") == 1 and n.endswith("/PKG-INFO")]
+    if len(infos) > 1:
+        raise ValueError(f"{len(infos)} PKG-INFO files, expected one")
+    meta_text = infos[0]().decode("utf-8", "replace") if infos else None
+    licences, extra = {}, new_extra()
     for n, read in items:
         parts = n.split("/")
-        if len(parts) < 2 or any(x in ("", ".", "..") for x in parts[1:]):
+        if any(x in ("", ".", "..") for x in parts[1:]) or n.count("/") == 1 and n.endswith("/PKG-INFO"):
             continue
-        if len(parts) == 2 and parts[1] == "PKG-INFO":
-            meta_text = read().decode("utf-8", "replace")
-        elif len(parts) <= 4 and is_licence(parts[1:]):
+        if 2 <= len(parts) <= 4 and is_licence(parts[1:]):
             licences["/".join(parts[1:])] = read()
-    return meta_text, licences
-def inside(path):
-    real = os.path.realpath(path)
-    return real == lic_root or real.startswith(lic_root + os.sep)
+        elif len(parts) > 2:
+            note_inner(extra, parts[1:], read)
+    return meta_text, licences, extra
+def inside(path, folder):
+    real, root = os.path.realpath(path), os.path.realpath(folder)
+    return real.startswith(root + os.sep)
+def same_name(a, b):
+    return re.sub(r"[-_.]+", "-", a or "").lower() == re.sub(r"[-_.]+", "-", b or "").lower()
+def same_version(a, b):
+    try:
+        from pip._vendor.packaging.version import Version
+        return str(Version(a)) == str(Version(b))
+    except Exception:
+        return (a or "").lower() == (b or "").lower()
 os.makedirs(lic_dir, exist_ok=True)
 entries = []
 for f in sorted(os.listdir(dist_dir)):
@@ -147,41 +213,58 @@ for f in sorted(os.listdir(dist_dir)):
         continue
     try:
         if f.endswith(".whl"):
-            meta_text, licences, vcs = read_wheel(p)
+            meta_text, licences, vcs, extra = read_wheel(p)
         else:
-            meta_text, licences, vcs = read_sdist(p, f)
-    except (OSError, ValueError, zipfile.BadZipFile, tarfile.TarError, EOFError) as e:
+            meta_text, licences, vcs, extra = read_sdist(p, f)
+    except Exception as e:  # a corrupt or odd archive is listed, never a traceback
         entries.append({**base, "name": f, "version": None, "note": f"could not read: {e}"})
         continue
     meta = email.parser.Parser().parsestr(meta_text or "")
-    name, version = meta.get("Name"), meta.get("Version")
+    # The name and version come from the file name; the metadata counts only when it names the same.
+    name, version = name_from_file(f)
     if not (plain(name, NAME) and plain(version, VERSION)):
-        name, version = name_from_file(f)
-        if not (plain(name, NAME) and plain(version, VERSION)):
-            entries.append({**base, "name": f, "version": None,
-                            "note": "name or version is not plain; licence files not copied"})
-            continue
-        meta_text = meta_text if vcs else None  # metadata naming another package is not trusted
-        if not vcs:
-            entries.append({**base, "name": name, "version": version,
-                            "note": "its metadata names another package or none; licence not read"})
-            continue
+        entries.append({**base, "name": f, "version": None,
+                        "note": "file name gives no plain name and version; not read"})
+        continue
+    if meta_text and not (same_name(meta.get("Name"), name) and same_version(meta.get("Version"), version)):
+        entries.append({**base, "name": name, "version": version,
+                        "note": "its metadata names another package or version than its file; licence not read"})
+        continue
     dest = os.path.join(lic_dir, f"{name}-{version}")
     copied = []
     for rel, data in sorted(licences.items()):
         out = os.path.join(dest, *rel.split("/"))
-        if not inside(out):
-            raise SystemExit(f"qq: refusing to write {out!r}: outside {lic_dir}")
+        if not inside(out, dest):
+            raise SystemExit(f"qq: refusing to write {out!r}: outside {dest}")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with open(out, "wb") as h:
             h.write(data)
         rel_out = os.path.relpath(out, os.path.dirname(report))
         copied.append(rel_out)
         base["sha256"][rel_out] = hashlib.sha256(data).hexdigest()
+    def write(rel, data, into):
+        out = os.path.join(dest, *rel.split("/"))
+        if not inside(out, dest):
+            raise SystemExit(f"qq: refusing to write {out!r}: outside {dest}")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "wb") as h:
+            h.write(data)
+        rel_out = os.path.relpath(out, os.path.dirname(report))
+        into.append(rel_out)
+        base["sha256"][rel_out] = hashlib.sha256(data).hexdigest()
+    nested, sboms = [], []
+    for rel, data in sorted(extra["nested_licences"].items()):
+        write("nested/" + rel, data, nested)
+    for rel, data in sorted(extra["sboms"].items()):
+        write(rel, data, sboms)
     entries.append({**base, "name": name, "version": version, "source": "vcs" if vcs else "index",
                     "license": spdx(meta) if meta_text else None,
                     "license_statements": statements(meta) if meta_text else [],
-                    "license_files": copied})
+                    "license_files": copied, "nested_license_files": nested,
+                    "nested_metadata": extra["nested_metadata"],
+                    "sbom": {"files": sboms, "licenses": sorted({l for d in extra["sboms"].values()
+                                                                  for l in sbom_licences(d)})},
+                    "compiled": {"count": len(extra["compiled"]), "files": extra["compiled"][:50]}})
 with open(report, "w") as h:
     json.dump({"schema": "qq-vendor/1", "packages": entries}, h, indent=2, sort_keys=True)
 print(f"qq: {len(entries)} distributions, {sum(e['license'] is None for e in entries)} with no readable licence")
@@ -193,9 +276,18 @@ print(f"qq: {len(entries)} distributions, {sum(e['license'] is None for e in ent
 # download them too: installing an sdist offline builds it, and that needs its backend. Only plain
 # requirements pass: an entry that is an option or names a URL is refused.
 BUILD_REQUIRES = r'''
-import os, re, sys, tarfile, tomllib, zipfile
+import os, sys, tarfile, tomllib, zipfile
 dist_dir, out = sys.argv[1:3]
-PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,\s-]*\])?\s*([<>=!~]=?\s*[A-Za-z0-9.*+!_-]+\s*(,\s*[<>=!~]=?\s*[A-Za-z0-9.*+!_-]+\s*)*)?(;[^\n\r]*)?")
+from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
+def plain(r):
+    # A PEP 508 requirement with no URL: pip's own parser decides, so `name (>=1)` and `===` pass and
+    # an option, a URL or anything after `;` that is not a marker does not.
+    if not isinstance(r, str) or r.strip().startswith("-") or "://" in r:
+        return False
+    try:
+        return Requirement(r).url is None
+    except InvalidRequirement:
+        return False
 reqs, bad = set(), []
 for f in sorted(os.listdir(dist_dir)):
     p = os.path.join(dist_dir, f)
@@ -217,7 +309,7 @@ for f in sorted(os.listdir(dist_dir)):
     except tomllib.TOMLDecodeError:
         found = None
     for r in (found if isinstance(found, list) and found else ["setuptools>=40.8.0", "wheel"]):
-        if isinstance(r, str) and PLAIN.fullmatch(r.strip()) and "://" not in r:
+        if plain(r):
             reqs.add(r.strip())
         else:
             bad.append(f"{f}: {r!r}")
@@ -234,35 +326,52 @@ print(f"qq: {len(reqs)} build requirements for source distributions")
 # may not name another place to download from: a --find-links URL or a direct archive URL. A git
 # URL is allowed: a git dependency is never mirrored and is fetched from its repo.
 OFFLINE_CHECK = r'''
-import os, re, sys
-URL = re.compile(r"^[a-z][a-z0-9+.-]*://", re.I)
-bad, seen = [], set()
-def check(path):
-    path = os.path.realpath(path)
-    if path in seen:
-        return
-    seen.add(path)
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.split(" #", 1)[0].strip()
-            if not line or line.startswith("#"):
-                continue
-            words = line.replace("=", " ", 1).split() if line.startswith("-") else [line]
-            opt = words[0]
-            if opt in ("-r", "--requirement", "-c", "--constraint") and len(words) > 1:
-                check(os.path.join(os.path.dirname(path), words[1]))
-            elif opt in ("-f", "--find-links") and len(words) > 1 and URL.match(words[1]) \
-                    and not words[1].lower().startswith("file:"):
-                bad.append(f"{path}: {line}")
-            elif not line.startswith("-"):
-                url = line.split("@", 1)[1].strip() if " @ " in line or "@ " in line else line
-                if URL.match(url) and not url.lower().startswith(("git+", "file:")):
-                    bad.append(f"{path}: {line}")
-check(sys.argv[1])
+import email.parser, os, re, sys, tarfile, zipfile
+from pip._internal.network.session import PipSession
+from pip._internal.req.req_file import RequirementsFileParser, get_line_parser
+URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]*")
+requirements, dists = sys.argv[1], sys.argv[2]
+def remote(link):
+    # A link the bundle cannot stand in for: any URL but a git repo or a local file.
+    link = link.strip().strip("'\"")
+    return "://" in link and not link.lower().startswith(("git+", "file:"))
+bad = []
+# pip's own parser: the same includes (-r, -c, -rFILE), option spellings and ${VAR} expansion.
+for line in RequirementsFileParser(PipSession(), get_line_parser(None)).parse(requirements, constraint=False):
+    where = f"{line.filename}:{line.lineno}"
+    for link in (getattr(line.opts, "find_links", None) or []) if line.opts else []:
+        if remote(link) or (link.startswith("$") and "{" in link):
+            bad.append(f"{where}: --find-links {link}")
+    if line.requirement and any(remote(u) for u in URL.findall(line.requirement)):
+        bad.append(f"{where}: {line.requirement}")
+    elif line.requirement and "://" in line.requirement and not URL.findall(line.requirement):
+        bad.append(f"{where}: {line.requirement}")
+# The bundle's own packages may not depend on a URL either (Requires-Dist: name @ https://...).
+for f in sorted(os.listdir(dists)) if os.path.isdir(dists) else []:
+    p, metas = os.path.join(dists, f), []
+    try:
+        if f.endswith(".whl"):
+            with zipfile.ZipFile(p) as z:
+                metas = [z.read(n).decode("utf-8", "replace") for n in z.namelist()
+                         if len(n.split("/")) == 2 and n.endswith(".dist-info/METADATA")]
+        elif f.endswith(".zip"):
+            with zipfile.ZipFile(p) as z:
+                metas = [z.read(n).decode("utf-8", "replace") for n in z.namelist()
+                         if len(n.split("/")) == 2 and n.endswith("/PKG-INFO")]
+        elif f.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+            with tarfile.open(p) as t:
+                metas = [t.extractfile(m).read().decode("utf-8", "replace") for m in t.getmembers()
+                         if m.isfile() and len(m.name.split("/")) == 2 and m.name.endswith("/PKG-INFO")]
+    except Exception as e:
+        bad.append(f"{f}: could not read: {e}")
+    for text in metas:
+        for dep in email.parser.Parser().parsestr(text).get_all("Requires-Dist") or []:
+            if any(remote(u) for u in URL.findall(dep)):
+                bad.append(f"{f}: Requires-Dist: {dep}")
 if bad:
-    sys.exit("qq: offline fetch installs only from the bundle (and git repos); these lines would download"
+    sys.exit("qq: offline fetch installs only from the bundle (and git repos); these would download"
              " from elsewhere:\n  " + "\n  ".join(bad))
-print("qq: requirements name no other download source")
+print("qq: requirements and bundle name no other download source")
 '''
 
 # Empties a folder (made if missing), so a second vendor into the same {out} reports only this run.

@@ -123,6 +123,8 @@ def test_a_git_dependency_is_marked_vcs(tmp_path):
                    check=True)
     (entry,) = json.loads(report.read_text())["packages"]
     assert set(entry.pop("sha256")) == {"dists/own-tool-0.2.0.zip"}
+    for k in ("nested_license_files", "nested_metadata", "sbom", "compiled"):
+        entry.pop(k)
     assert entry == {"name": "own-tool", "version": "0.2.0", "source": "vcs", "license": None,
                      "license_statements": [], "files": ["dists/own-tool-0.2.0.zip"], "license_files": []}
 
@@ -221,15 +223,121 @@ def test_build_requirements_must_be_plain(tmp_path):
 
 @pytest.mark.parametrize("line, ok", [
     ("requests==2.0", True), ("own @ git+https://github.com/o/own@abc", True), ("--find-links ./local", True),
-    ("--find-links https://example.invalid/w", False), ("-f http://example.invalid/w", False),
-    ("pkg @ https://example.invalid/pkg-1.0.whl", False), ("https://example.invalid/pkg-1.0.tar.gz", False),
     ("--index-url https://example.invalid/simple", True),  # ignored under --no-index
+    ("--find-links https://example.invalid/w", False), ("-f http://example.invalid/w", False),
+    ("-fhttps://example.invalid/w", False), ("--find https://example.invalid/w", False),
+    ("--find-links ${QQ_TEST_URL}", False), ("--no-index --find-links https://example.invalid/w", False),
+    ("pkg @ https://example.invalid/pkg-1.0.whl", False), ("https://example.invalid/pkg-1.0.tar.gz", False),
+    ("good@http://example.invalid/good-1.0-py3-none-any.whl", False),
+    ("good[x]@http://example.invalid/good.whl", False), ("good\t@\thttp://example.invalid/good.whl", False),
+    ("'pkg @ https://example.invalid/z.whl'", False),
 ])
-def test_offline_check(tmp_path, line, ok):
+@pytest.mark.parametrize("include", ["-r inner.txt", "-rinner.txt"])
+def test_offline_check(tmp_path, monkeypatch, line, ok, include):
     from qqrecipes.adapters import _vendor_python
+    monkeypatch.setenv("QQ_TEST_URL", "https://example.invalid/env")
     (tmp_path / "inner.txt").write_text(line + "\n")
-    (tmp_path / "req.txt").write_text("-r inner.txt\n")
-    assert (run_script(_vendor_python.OFFLINE_CHECK, tmp_path / "req.txt").returncode == 0) is ok
+    (tmp_path / "req.txt").write_text(include + "\n")
+    p = run_script(_vendor_python.OFFLINE_CHECK, tmp_path / "req.txt", tmp_path / "nodists")
+    assert (p.returncode == 0) is ok, p.stderr
+
+
+def test_offline_check_refuses_a_bundled_package_that_depends_on_a_url(tmp_path):
+    from qqrecipes.adapters import _vendor_python
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    (tmp_path / "req.txt").write_text("app==1.0\n")
+    wheel(dists, "app", "1.0", ["Requires-Dist: good @ git+https://github.com/o/good@abc"])
+    assert run_script(_vendor_python.OFFLINE_CHECK, tmp_path / "req.txt", dists).returncode == 0
+    wheel(dists, "app", "1.0", ["Requires-Dist: good @ http://example.invalid/good-1.0-py3-none-any.whl"])
+    p = run_script(_vendor_python.OFFLINE_CHECK, tmp_path / "req.txt", dists)
+    assert p.returncode != 0 and "Requires-Dist: good @ http" in p.stderr
+
+
+def sdist(where, filename, members):
+    import io, tarfile
+    with tarfile.open(where / filename, "w:gz") as t:
+        for n, data in members:
+            info = tarfile.TarInfo(n)
+            info.size = len(data.encode())
+            t.addfile(info, io.BytesIO(data.encode()))
+
+
+def test_an_sdist_needs_one_top_folder_and_one_pkg_info(tmp_path):
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    gpl = "Metadata-Version: 2.1\nName: gpl\nVersion: 1.0\nLicense-Expression: GPL-3.0-only\n"
+    mit = "Metadata-Version: 2.1\nName: gpl\nVersion: 1.0\nLicense-Expression: MIT\n"
+    sdist(dists, "gpl-1.0.tar.gz", [("PKG-INFO", gpl), ("setup.py", ""), ("gpl-1.0/PKG-INFO", gpl), ("zz/PKG-INFO", mit)])
+    sdist(dists, "two-1.0.tar.gz", [("two-1.0/PKG-INFO", gpl), ("two-1.0/PKG-INFO", mit)])
+    sdist(dists, "fine-1.0.tar.gz", [("fine-1.0/PKG-INFO", mit.replace("gpl", "fine")), ("fine-1.0/LICENSE", "MIT\n")])
+    e = report_of(tmp_path, dists)
+    assert e["gpl-1.0.tar.gz"]["license"] is None and "could not read" in e["gpl-1.0.tar.gz"]["note"]
+    assert e["two-1.0.tar.gz"]["license"] is None and "could not read" in e["two-1.0.tar.gz"]["note"]
+    assert e["fine"]["license"] == "MIT"
+
+
+def test_a_wheel_with_two_metadata_files_is_unreadable(tmp_path):
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    path = wheel(dists, "dup", "1.0", ["License-Expression: GPL-3.0-only"])
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr("dup-1.0.dist-info/METADATA", "Metadata-Version: 2.4\nName: dup\nVersion: 1.0\nLicense-Expression: MIT\n")
+    e = report_of(tmp_path, dists)["dup-1.0-py3-none-any.whl"]
+    assert e["license"] is None and "could not read" in e["note"]
+
+
+def test_one_package_cannot_write_another_ones_licence(tmp_path):
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    wheel(dists, "victim", "1.0", ["License-Expression: MIT"], licence="victim text\n")
+    path = wheel(dists, "attacker", "1.0", ["License-Expression: MIT"])
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr("attacker-1.0.dist-info/licenses/../../victim-1.0/licenses/LICENSE", "replaced\n")
+    sdist(dists, "posing-1.0.tar.gz", [("posing-1.0/PKG-INFO", "Metadata-Version: 2.1\nName: victim\nVersion: 1.0\n"
+                                       "License-Expression: MIT\n"), ("posing-1.0/LICENSE", "replaced too\n")])
+    e = report_of(tmp_path, dists)
+    assert (tmp_path / "licenses" / "victim-1.0" / "licenses" / "LICENSE").read_text() == "victim text\n"
+    assert "another package" in e["posing"]["note"] and e["posing"]["license"] is None
+
+
+def test_the_write_check_stops_a_path_outside_the_package_folder(tmp_path):
+    from qqrecipes.adapters import _vendor_python
+    # The member filter already drops `..`; take it away to show the write check holds on its own.
+    script = _vendor_python.SCRIPT.replace('if not parts[-1] or any(x in ("", ".", "..") for x in parts) or',
+                                           "if not parts[-1] or")
+    assert script != _vendor_python.SCRIPT
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    path = wheel(dists, "attacker", "1.0", ["License-Expression: MIT"])
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr("attacker-1.0.dist-info/licenses/../../victim-1.0/LICENSE", "replaced\n")
+    p = run_script(script, dists, tmp_path / "vendor.json", tmp_path / "licenses")
+    assert p.returncode != 0 and "refusing to write" in p.stderr
+    assert not (tmp_path / "licenses" / "victim-1.0").exists()
+
+
+def test_a_corrupt_archive_is_listed(tmp_path):
+    import gzip
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    sdist(dists, "bad-1.0.tar.gz", [("bad-1.0/PKG-INFO", "Name: bad\n")])
+    data = (dists / "bad-1.0.tar.gz").read_bytes()
+    (dists / "bad-1.0.tar.gz").write_bytes(data[:20] + b"\x00" * 40 + data[60:])
+    e = report_of(tmp_path, dists)
+    assert "could not read" in e["bad-1.0.tar.gz"]["note"]
+
+
+@pytest.mark.parametrize("req, ok", [("setuptools (>=60)", True), ("setuptools===68.0", True),
+                                      ("wheel; python_version >= '3'", True),
+                                      ("wheel; --extra-index-url http://x", False), ("--pre", False),
+                                      ("pkg @ https://x/p.whl", False)])
+def test_build_requirement_forms(tmp_path, req, ok):
+    from qqrecipes.adapters import _vendor_python
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    sdist(dists, "s-1.0.tar.gz", [("s-1.0/pyproject.toml", f"[build-system]\nrequires = [{json.dumps(req)}]\n")])
+    assert (run_script(_vendor_python.BUILD_REQUIRES, dists, tmp_path / "r.txt").returncode == 0) is ok
 
 
 def test_offline_fetch_plan_is_isolated_and_checked(repo, tmp_path, monkeypatch):
@@ -238,7 +346,9 @@ def test_offline_fetch_plan_is_isolated_and_checked(repo, tmp_path, monkeypatch)
     (p,) = plan(m, "fetch", repo)
     names = [a.name for a in p.actions]
     assert names[-2:] == ["offline-check", "install"]
+    assert dict(p.actions[-1].env)["PIP_CONFIG_FILE"] == "/dev/null" and dict(p.actions[-1].env)["PIP_FIND_LINKS"] == ""
     argv = p.actions[-1].argv
+    assert "--no-cache-dir" in argv
     assert argv[argv.index("pip") + 1] == "--isolated"
     assert "--no-index" in argv and argv[argv.index("--find-links") + 1] == str(tmp_path / "bundle" / "server" / "dists")
     monkeypatch.delenv("QQ_VENDOR_DIR")
@@ -255,3 +365,26 @@ def test_vendor_twice_reports_only_this_run(repo, tmp_path):
     assert not stale.exists()
     names = {p["name"] for p in json.loads((out / "vendor" / "server" / "vendor.json").read_text())["packages"]}
     assert names == {"qqmit", "qqclassic", "qqunknown"}
+
+
+def test_report_lists_what_a_wheel_carries_for_others(tmp_path):
+    dists = tmp_path / "dists"
+    dists.mkdir()
+    path = wheel(dists, "carrier", "1.0", ["License-Expression: MIT"])
+    sbom = {"bomFormat": "CycloneDX", "components": [{"name": "zlib", "licenses": [{"license": {"id": "Zlib"}}]},
+                                                     {"name": "x", "licenses": [{"expression": "LGPL-2.1-only"}]}]}
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr("carrier/_vendor/auto-2.2.2.dist-info/LICENSE", "GNU LESSER GENERAL PUBLIC LICENSE\n")
+        z.writestr("carrier/_vendor/auto-2.2.2.dist-info/METADATA",
+                   "Metadata-Version: 2.1\nName: auto\nVersion: 2.2.2\nLicense: LGPLv3\n")
+        z.writestr("carrier/_lib.cpython-314-x86_64-linux-gnu.so", "elf")
+        z.writestr("carrier.libs/libfoo.so.1.2", "elf")
+        z.writestr("carrier-1.0.dist-info/sboms/bom.cdx.json", json.dumps(sbom))
+    e = report_of(tmp_path, dists)["carrier"]
+    assert e["license"] == "MIT"  # the top-level licence is unchanged
+    assert e["nested_license_files"] == ["licenses/carrier-1.0/nested/carrier/_vendor/auto-2.2.2.dist-info/LICENSE"]
+    assert (tmp_path / e["nested_license_files"][0]).read_text().startswith("GNU LESSER")
+    assert e["nested_metadata"] == [{"path": "carrier/_vendor/auto-2.2.2.dist-info/METADATA", "name": "auto",
+                                     "version": "2.2.2", "license_statements": [{"field": "License", "value": "LGPLv3"}]}]
+    assert e["compiled"]["count"] == 2
+    assert e["sbom"]["licenses"] == ["LGPL-2.1-only", "Zlib"] and len(e["sbom"]["files"]) == 1

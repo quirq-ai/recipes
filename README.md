@@ -18,17 +18,22 @@ them. As there, the core says *what* to do with a target and the recipe says *ho
 - **`vendor` (V1-SYN-01, optional).** Downloads a target's dependencies into
   `{out}/vendor/<target>/`, with their licence files and a `vendor.json` report (`qq-vendor/1`: per
   package its name, version, source (`index`, or `vcs` for a git dependency), SPDX licence or null when the metadata does not say it plainly, every
-  licence statement as written, its files with their sha256, and its licence files). Only a
-  distribution's own top-level metadata counts, its name and version must be plain, and nothing is
-  written outside `{out}`; a file of an unknown type is listed with a note. Each run empties
+  licence statement as written, its files with their sha256, and its licence files; plus what it
+  carries for others: licence files and metadata of vendored packages inside it, its SBOMs
+  (`.dist-info/sboms/`) with the licences they state, and its compiled libraries). Name and version
+  come from the file name, and the metadata counts only when it is the distribution's own (a wheel's
+  one top-level `.dist-info/METADATA`, an sdist's one top folder and `PKG-INFO`) and names the same
+  package; nothing is written outside the package's own licence folder; a file of an unknown type is listed with a note. Each run empties
   `dists/` and `licenses/` first. It runs alone, without `fetch` or `build`, and still makes the
   target's `.qq/venv`. **Downloading a source distribution runs its build code with the job's
   environment: run `vendor` with no secrets in it.** A kind without `vendor` prints "missing" and
   exits 0. quirq-ai/sync builds the
   mirror bundle from it and leaves out, and lists, every package whose licence is not on the
   allowlist. With `QQ_VENDOR_DIR` set to an unpacked bundle, `fetch` installs from it alone and asks
-  no package index: pip runs `--isolated --no-index`, after a check that the requirements name no
-  `--find-links` URL or direct archive URL. Hashes are checked only where the requirements carry
+  no package index: pip runs `--isolated --no-index --no-cache-dir` (with `PIP_CONFIG_FILE` and
+  `PIP_FIND_LINKS` emptied for the pip that installs build backends), after a check, with pip's own
+  requirements parser, that neither the requirements nor the bundle's packages name a link that is
+  not a git repo or a local file. Hashes are checked only where the requirements carry
   `--hash`; the mirror records each file's sha256. A git dependency is never mirrored: a build fetches it from its own repo at
   the pinned commit, so a build with the registries blocked still needs GitHub for it. infra-config's `kinds.toml` need not list `vendor`; `check-kinds` notes it.
 - A capability turns a target into **actions**, shaped like the REAPI `Action`: a command, an input
