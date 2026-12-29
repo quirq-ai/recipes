@@ -365,3 +365,46 @@ def test_helper_builds_nothing_without_a_daemon(fake, tmp_path):
     p, calls = helper("build", str(out), "img", "Dockerfile", ".", "linux/amd64")
     assert p.returncode != 0 and "daemon is not running" in p.stderr
     assert not any(c["argv"][:2] == ["buildx", "create"] for c in calls)
+
+
+def test_helper_says_plainly_when_docker_is_not_installed(fake, tmp_path):
+    helper, work, out = fake
+    p, _ = helper("build", str(out), "img", "Dockerfile", ".", "linux/amd64", PATH="/nonexistent")
+    assert p.returncode == 2 and "docker is not installed" in p.stderr and "Traceback" not in p.stderr
+
+
+def test_helper_leaves_the_whole_out_folder_out_of_the_context(fake):
+    helper, work, out = fake
+    results = work / "results" / "image"
+    p, calls = helper("build", str(results), "img", "Dockerfile", ".", "linux/amd64")
+    assert p.returncode == 0, p.stderr
+    (b,) = builds(calls)
+    assert "results" in b["ignore"].splitlines()  # logs and results.json too, not just image/
+
+
+def test_helper_cancel_stops_the_build_and_removes_its_temp_folder(fake, tmp_path):
+    helper, work, out = fake
+    script = tmp_path / "bin" / "docker"
+    script.write_text(FAKE_DOCKER.replace(
+        'if args[:2] == ["buildx", "build"]:',
+        'if args[:2] == ["buildx", "build"]:\n    Path(os.environ["FAKE_PID"]).write_text(str(os.getpid()))\n'
+        '    import time; time.sleep(60)\nif False:'))
+    import os
+    import signal
+    import time
+    pidfile = tmp_path / "build.pid"
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "FAKE_DOCKER_LOG": str(tmp_path / "l"),
+           "FAKE_DIGEST": D1, "FAKE_PUSH_DIGEST": D1, "FAKE_PID": str(pidfile), "TMPDIR": str(tmp_path / "tmp")}
+    (tmp_path / "tmp").mkdir()
+    proc = subprocess.Popen([sys.executable, str(HELPER_PY), "build", str(out), "img", "Dockerfile", ".",
+                             "linux/amd64"], env=env, cwd=work)
+    deadline = time.monotonic() + 20
+    while not pidfile.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    build_pid = int(pidfile.read_text())
+    proc.send_signal(signal.SIGTERM)  # only the helper, as a runner that signals one process would
+    assert proc.wait(timeout=20) == 128 + signal.SIGTERM
+    time.sleep(0.5)
+    with pytest.raises(ProcessLookupError):
+        os.kill(build_pid, 0)
+    assert list((tmp_path / "tmp").iterdir()) == []

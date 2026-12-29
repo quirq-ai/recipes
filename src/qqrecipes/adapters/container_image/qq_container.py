@@ -47,9 +47,30 @@ def die(msg: str, code: int = 2):
     sys.exit(code)
 
 
+class Cancelled(SystemExit):
+    """TERM or INT: unwind, so a running child is stopped and temporary folders are removed."""
+
+
+def _cancel(signum, _frame):
+    raise Cancelled(128 + signum)
+
+
 def run(argv: list[str], **kw) -> subprocess.CompletedProcess:
     print("+ " + " ".join(argv), flush=True)
-    return subprocess.run(argv, check=False, **kw)
+    try:
+        child = subprocess.Popen(argv, **kw)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(argv, 127)  # the tool is not installed
+    try:
+        return subprocess.CompletedProcess(argv, child.wait())
+    except BaseException:
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        raise
 
 
 def need(argv: list[str], what: str):
@@ -73,8 +94,11 @@ def ensure_builder():
 
 
 def source_date_epoch(context: Path) -> str:
-    p = subprocess.run(["git", "-C", str(context), "log", "-1", "--format=%ct"],
-                       capture_output=True, text=True, check=False)
+    try:
+        p = subprocess.run(["git", "-C", str(context), "log", "-1", "--format=%ct"],
+                           capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return "0"  # no git: timestamps are 0
     t = p.stdout.strip()
     return t if p.returncode == 0 and t.isdigit() else "0"
 
@@ -88,7 +112,8 @@ def ignore_file(dockerfile: Path, context: Path, out: Path, workdir: Path) -> Pa
     rules = base.read_text() if base.is_file() else ""
     extra = [".qq", "**/.qq"]
     try:
-        extra.append(out.resolve().relative_to(context.resolve()).as_posix())
+        # OUT is {out}/image: leave out the whole {out} folder, with its logs and results.
+        extra.append(out.parent.resolve().relative_to(context.resolve()).as_posix())
     except ValueError:
         pass  # the output folder is outside the context
     copy = workdir / "Dockerfile"
@@ -260,9 +285,11 @@ def main(argv: list[str]) -> None:
         die(f"{mode} takes {shapes[mode]} arguments, got {len(args)}")
     preflight()
     out, tag = Path(args[0]), args[1]
-    if mode == "serve":
+    if mode == "serve":  # serve has its own handler, which stops the container
         cmd_serve(out, tag, args[2], args[3])
         return
+    signal.signal(signal.SIGTERM, _cancel)
+    signal.signal(signal.SIGINT, _cancel)
     ensure_builder()
     dockerfile, context = Path(args[2]), Path(args[3])
     if not dockerfile.is_file():
