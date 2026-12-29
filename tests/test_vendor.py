@@ -77,7 +77,7 @@ def test_vendor_plan_downloads_then_reports(repo):
     m = loads((repo / "infra" / "repo.toml").read_text())
     (p,) = plan(m, "vendor", repo)
     names = [a.name for a in p.actions]
-    assert names[-2:] == ["download", "licenses"] and all(not a.cacheable for a in p.actions)
+    assert names[-4:] == ["download", "build-requires", "download-build", "licenses"] and all(not a.cacheable for a in p.actions)
     assert p.actions[-1].outputs == ("{out}/vendor/server/vendor.json",)
 
 

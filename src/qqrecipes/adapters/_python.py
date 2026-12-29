@@ -98,14 +98,21 @@ def install(adapter: Adapter, target: Target, ctx: Context, default: str) -> Act
 
 def vendor(adapter: Adapter, target: Target, ctx: Context, default: str) -> list[Action]:
     """Download every distribution the requirements need, for this interpreter and platform, into
-    {out}/vendor/<target>/dists, and write the licence report beside it (qq-vendor/1)."""
+    {out}/vendor/<target>/dists, then the build backends of any source distribution among them
+    (an offline install builds those), and write the licence report beside it (qq-vendor/1)."""
     requirements = requirements_file(adapter, target, ctx, default)
     base = f"{{out}}/vendor/{target.name}"
     download = adapter.action(target, ctx, "vendor", "download",
                               [VENV_PYTHON, "-m", "pip", "download", "--quiet", "--disable-pip-version-check",
                                "--dest", f"{base}/dists", "-r", requirements], cacheable=False)
+    scan = adapter.action(target, ctx, "vendor", "build-requires",
+                          [VENV_PYTHON, "-c", _vendor_python.BUILD_REQUIRES, f"{base}/dists",
+                           f"{base}/build-requires.txt"], cacheable=False)
+    build_deps = adapter.action(target, ctx, "vendor", "download-build",
+                                [VENV_PYTHON, "-m", "pip", "download", "--quiet", "--disable-pip-version-check",
+                                 "--dest", f"{base}/dists", "-r", f"{base}/build-requires.txt"], cacheable=False)
     report = adapter.action(target, ctx, "vendor", "licenses",
                             [VENV_PYTHON, "-c", _vendor_python.SCRIPT, f"{base}/dists",
                              f"{base}/vendor.json", f"{base}/licenses"],
                             cacheable=False, outputs=(f"{base}/vendor.json",))
-    return [*venv_actions(adapter, target, ctx, "vendor"), download, report]
+    return [*venv_actions(adapter, target, ctx, "vendor"), download, scan, build_deps, report]

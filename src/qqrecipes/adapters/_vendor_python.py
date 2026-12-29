@@ -105,3 +105,36 @@ with open(report, "w") as h:
     json.dump({"schema": "qq-vendor/1", "packages": entries}, h, indent=2)
 print(f"qq: {len(entries)} distributions, {sum(e['license'] is None for e in entries)} with no readable licence")
 '''
+
+
+# The build requirements of every source distribution in DIST_DIR (pyproject.toml's
+# [build-system] requires, or setuptools when it has none), one per line in OUT, so vendor can
+# download them too: installing an sdist offline builds it, and that needs its backend.
+BUILD_REQUIRES = r'''
+import os, sys, tarfile, tomllib, zipfile
+dist_dir, out = sys.argv[1:3]
+reqs = set()
+for f in sorted(os.listdir(dist_dir)):
+    p = os.path.join(dist_dir, f)
+    text = None
+    if f.endswith(".tar.gz"):
+        with tarfile.open(p) as t:
+            for m in t.getmembers():
+                if m.isfile() and len(m.name.split("/")) == 2 and m.name.endswith("/pyproject.toml"):
+                    text = t.extractfile(m).read().decode("utf-8", "replace")
+    elif f.endswith(".zip"):
+        with zipfile.ZipFile(p) as z:
+            for n in z.namelist():
+                if len(n.split("/")) == 2 and n.endswith("/pyproject.toml"):
+                    text = z.read(n).decode("utf-8", "replace")
+    else:
+        continue
+    try:
+        found = tomllib.loads(text).get("build-system", {}).get("requires") if text else None
+    except tomllib.TOMLDecodeError:
+        found = None
+    reqs.update(found if isinstance(found, list) and found else ["setuptools>=40.8.0", "wheel"])
+with open(out, "w") as h:
+    h.write("".join(r + "\n" for r in sorted(reqs)))
+print(f"qq: {len(reqs)} build requirements for source distributions")
+'''
