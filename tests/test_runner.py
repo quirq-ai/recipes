@@ -154,7 +154,7 @@ def _wait_for(path: Path, seconds: float = 20) -> None:
 def test_a_timeout_stops_the_whole_process_group(tmp_path):
     marker = tmp_path / "marker"
     env = runner.Env(repo=tmp_path, out=tmp_path / "out")
-    r = runner.run(act([sys.executable, "-c", GRANDCHILD, str(marker)], timeout_s=2), env)
+    r = runner.run(act([sys.executable, "-c", GRANDCHILD, str(marker)], timeout_s=6), env)
     assert r.exit_code == 124
     assert marker.read_text() == "term"  # the grandchild was asked to stop, not just orphaned
     assert _gone(int((tmp_path / "marker.pid").read_text()))

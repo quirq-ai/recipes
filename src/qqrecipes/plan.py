@@ -10,7 +10,8 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from qqrecipes import loader
-from qqrecipes.contract import CAPABILITIES, KEYED_ENV_PREFIX, Context, ContractError, Plan, Target
+from qqrecipes.contract import (CAPABILITIES, KEYED_ENV_PREFIX, OPTIONAL_CAPABILITIES, Context, ContractError, Plan,
+                                Target)
 
 PREPARE = ("fetch", "build")
 
@@ -20,6 +21,8 @@ def stages(goal: str) -> tuple[str, ...]:
         raise ContractError(f"unknown goal {goal!r}; a goal is one of: {', '.join(CAPABILITIES)}")
     if goal in PREPARE:
         return PREPARE[: PREPARE.index(goal) + 1]
+    if goal in OPTIONAL_CAPABILITIES:
+        return (goal,)  # vendor runs alone: it is what a build later fetches from
     return PREPARE + (goal,)
 
 

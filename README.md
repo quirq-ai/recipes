@@ -13,8 +13,29 @@ them. As there, the core says *what* to do with a target and the recipe says *ho
   Each target has a `kind`, such as `python-service`, `pytest` or `node-app`. The list of kinds lives
   in `quirq-ai/infra-config` (`config/kinds.toml`).
 - One loader resolves a kind to its adapter. An adapter implements some of the capabilities `fetch`,
-  `build`, `test`, `package`, `run`, `deploy`, `bench` and `fuzz`. A capability it does not implement
-  is a declared state, not an error: a docs site simply has no `test`.
+  `build`, `test`, `package`, `run`, `deploy`, `bench` and `fuzz`, and the optional `vendor`. A
+  capability it does not implement is a declared state, not an error: a docs site simply has no `test`.
+- **`vendor` (V1-SYN-01, optional).** Downloads a target's dependencies into
+  `{out}/vendor/<target>/`, with their licence files and a `vendor.json` report (`qq-vendor/1`: per
+  package its name, version, source (`index`, or `vcs` for a git dependency), SPDX licence or null when the metadata does not say it plainly, every
+  licence statement as written, its files with their sha256, and its licence files; plus what it
+  carries for others: licence files and metadata of vendored packages inside it, its SBOMs
+  (`.dist-info/sboms/`) with the licences they state, and its compiled libraries). Name and version
+  come from the file name, and the metadata counts only when it is the distribution's own (a wheel's
+  one top-level `.dist-info/METADATA`, an sdist's one top folder and `PKG-INFO`) and names the same
+  package; nothing is written outside the package's own licence folder; a file of an unknown type is listed with a note. Each run empties
+  `dists/` and `licenses/` first. It runs alone, without `fetch` or `build`, and still makes the
+  target's `.qq/venv`. **Downloading a source distribution runs its build code with the job's
+  environment: run `vendor` with no secrets in it.** A kind without `vendor` prints "missing" and
+  exits 0. quirq-ai/sync builds the
+  mirror bundle from it and leaves out, and lists, every package whose licence is not on the
+  allowlist. With `QQ_VENDOR_DIR` set to an unpacked bundle, `fetch` installs from it alone and asks
+  no package index: pip runs `--isolated --no-index --no-cache-dir` (with `PIP_CONFIG_FILE` and
+  `PIP_FIND_LINKS` emptied for the pip that installs build backends), after a check, with pip's own
+  requirements parser, that neither the requirements nor the bundle's packages name a link that is
+  not a git repo or a local file. Hashes are checked only where the requirements carry
+  `--hash`; the mirror records each file's sha256. A git dependency is never mirrored: a build fetches it from its own repo at
+  the pinned commit, so a build with the registries blocked still needs GitHub for it. infra-config's `kinds.toml` need not list `vendor`; `check-kinds` notes it.
 - A capability turns a target into **actions**, shaped like the REAPI `Action`: a command, an input
   root digest, platform properties and an environment, producing output digests, an exit code and
   test results (JUnit XML). The same action runs locally, on a GitHub Actions runner, or later on a
@@ -108,8 +129,8 @@ GitHub's setup actions at the pinned versions, not yet from `quirq-ai/toolchains
 
 | Kind | Capabilities | Toolchain | Notes |
 |---|---|---|---|
-| `python-service` | fetch, build, run, deploy, bench | python | venv in `.qq/venv` from the pinned CPython; build byte-compiles srcs; run/deploy emit a service action for `params.entry` listening on `$PORT` (`params.port_env`), which `deploy` starts and probes (V0-REC-05); bench times start-up (`params.bench`, V0-PRF-01) |
-| `pytest` | fetch, test | python | installs `requirements-dev.txt`; writes JUnit XML to `{out}/junit/<target>.pytest.xml` |
+| `python-service` | fetch, build, run, deploy, bench, vendor | python | venv in `.qq/venv` from the pinned CPython; build byte-compiles srcs; run/deploy emit a service action for `params.entry` listening on `$PORT` (`params.port_env`), which `deploy` starts and probes (V0-REC-05); bench times start-up (`params.bench`, V0-PRF-01) |
+| `pytest` | fetch, test, vendor | python | installs `requirements-dev.txt`; writes JUnit XML to `{out}/junit/<target>.pytest.xml` |
 | `static-docs` | build, deploy | none (its builder and checks run on node) | builder `npm` (`npm ci --ignore-scripts`, `npm run build`, site in `params.site`, default `dist`) or `none` (the files are the site); then an offline link check: every href and src in the site's HTML (and, with builder `none`, every Markdown link too) must name a file in the site, under `params.base`, and a site with no page fails; JUnit in `{out}/junit/<target>.links.xml`. Deploy serves the site with a small GET-only static server on 127.0.0.1 that serves nothing outside the site (symlinks resolved) and no dot-path, and probes it. No `package` or `test`: a broken link fails the build |
 | `container-image` | build, package, deploy | none (docker and buildx from the machine) | `qq_container.py`, on a docker-container builder of its own (`qq-recipes`, created if missing and left with its cache; `docker buildx rm qq-recipes` removes it): build exports every `params.platforms` image as an OCI tarball to `{out}/image/<target>.oci.tar` with its digest in `<target>.digest`, the action's declared output; package pushes that digest to `params.image` (a registry host is required) by digest only, with no tag, refuses to push if a rebuild from the cache gives another digest, and writes `IMAGE@sha256:...` to `<target>.ref`, with the caller's registry login; deploy loads the image's manifest for this machine (its config checked against the tarball), publishes `params.container_port` (given as `$PORT`) on 127.0.0.1 only and probes it, removing the container and the local image on teardown. The context never includes `.qq` or the output folder; an output folder that is the context itself, holds files git tracks, or has characters an ignore rule would read as a pattern is refused. Timestamps come from `SOURCE_DATE_EPOCH`, so a digest is reproducible when the Dockerfile's own steps are (the example is; xo-space's apt and pip steps are not). Nothing is cached |
 | `node-app` | fetch, build, test, run, deploy, bench | node (bundles pnpm) | `pnpm install --frozen-lockfile`; build runs the `build` script; test runs `typecheck` (or `tsc --noEmit`), then vitest with JUnit or the `test` script; run/deploy use `next start`; bench times GETs of `params.bench.paths` once it is up (V0-PRF-01) |

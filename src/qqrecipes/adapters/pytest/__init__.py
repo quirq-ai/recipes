@@ -20,7 +20,10 @@ class Pytest(Adapter):
 
     def fetch(self, target, ctx):
         return [*_python.venv_actions(self, target, ctx),
-                _python.install(self, target, ctx, "requirements-dev.txt")]
+                *_python.install(self, target, ctx, "requirements-dev.txt")]
+
+    def vendor(self, target, ctx):
+        return _python.vendor(self, target, ctx, "requirements-dev.txt")
 
     def test(self, target, ctx):
         args = target.params.get("args", [])

@@ -42,8 +42,9 @@ def actions(plans, target, capability):
 
 def test_capabilities_match_kinds_toml():
     implemented = lambda k: {c for c, s in loader.load(k).capabilities().items() if s is State.IMPLEMENTED}
-    assert implemented("python-service") == {"fetch", "build", "run", "deploy", "bench"}
-    assert implemented("pytest") == {"fetch", "test"}
+    # kinds.toml lists the first set; vendor is optional (V1-SYN-01) and need not be listed.
+    assert implemented("python-service") == {"fetch", "build", "run", "deploy", "bench", "vendor"}
+    assert implemented("pytest") == {"fetch", "test", "vendor"}
 
 
 def test_test_goal_plan():

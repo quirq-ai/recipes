@@ -39,7 +39,10 @@ class PythonService(Adapter):
     toolchain = _python.TOOLCHAIN
 
     def fetch(self, target, ctx):
-        return [*_python.venv_actions(self, target, ctx), _python.install(self, target, ctx, "requirements.txt")]
+        return [*_python.venv_actions(self, target, ctx), *_python.install(self, target, ctx, "requirements.txt")]
+
+    def vendor(self, target, ctx):
+        return _python.vendor(self, target, ctx, "requirements.txt")
 
     def build(self, target, ctx):
         # Byte-compile every source: a syntax error anywhere fails the build.
