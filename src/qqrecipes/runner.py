@@ -145,8 +145,12 @@ def stop_group(child: subprocess.Popen, grace_s: float = STOP_GRACE_S) -> None:
         child.wait(timeout=grace_s)
     except subprocess.TimeoutExpired:
         pass
-    signal_group(signal.SIGKILL)
-    child.wait()
+    finally:  # also when a second signal cuts the wait short: then it stops at once
+        signal_group(signal.SIGKILL)
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def junit_path(action: Action, env: Env) -> Path | None:

@@ -52,3 +52,30 @@ def test_check_kinds(monkeypatch):
     problems, notes = cli.check_kinds(cfg)
     assert notes == ["later-kind (later): no adapter yet"]
     assert len(problems) == 1 and problems[0].startswith("docs-only:")
+
+
+import subprocess
+
+import pytest
+
+
+@pytest.mark.parametrize("out, message", [(".", "is or contains the repo"), ("..", "is or contains the repo"),
+                                          ("lib", "holds files git tracks")])
+def test_execute_refuses_an_output_folder_before_writing_to_it(repo, monkeypatch, capsys, out, message):
+    use_fake(monkeypatch)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    before = sorted(p.relative_to(repo.parent) for p in repo.parent.rglob("*") if ".git" not in p.parts)
+    assert cli.main(["execute", "build", "--repo", str(repo), "--out", str(repo / out)]) != 0
+    assert message in capsys.readouterr().err
+    after = sorted(p.relative_to(repo.parent) for p in repo.parent.rglob("*") if ".git" not in p.parts)
+    assert after == before  # no logs, junit or results.json written anywhere
+
+
+def test_execute_accepts_an_untracked_output_folder(repo, monkeypatch):
+    use_fake(monkeypatch)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    assert cli.main(["execute", "build", "--repo", str(repo), "--out", str(repo / "results"),
+                     "--target", "app"]) == 0
+    assert (repo / "results" / "results.json").exists()

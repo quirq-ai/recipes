@@ -19,6 +19,14 @@ them. As there, the core says *what* to do with a target and the recipe says *ho
   root digest, platform properties and an environment, producing output digests, an exit code and
   test results (JUnit XML). The same action runs locally, on a GitHub Actions runner, or later on a
   remote executor (`quirq-ai/remote-build`).
+- Each action runs in a process group of its own. A timeout, or a cancel of `qqrecipes execute`
+  (SIGTERM from a cancelled CI job, Ctrl-C, Ctrl-\\, or SIGHUP from a closed terminal), sends the
+  group SIGTERM, waits up to 20 s, then sends SIGKILL; a second signal during that wait kills at
+  once. Two consequences: a SIGKILL to the caller's own group (`timeout -s KILL`) no longer reaches
+  the action, so signal qqrecipes with TERM instead; and an action has no controlling terminal, so
+  anything that opens `/dev/tty` (a password prompt) fails rather than asks.
+- `--out` (default `.qq/out`) may not be the repo, contain it, or hold files git tracks; such a
+  folder is refused before anything is written.
 - The adapters are meant to replace the `interim` commands in infra-config's `kinds.toml`. Product
   CI does not run them yet: the workflows infra-config generates still run those `interim` commands.
 
