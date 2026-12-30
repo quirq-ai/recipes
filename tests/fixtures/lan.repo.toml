@@ -1,0 +1,23 @@
+# quirq-ai/lan as two go-module targets (V1 item 34: close the qq build/test gap for Go). CI runs
+# fetch, build and test on lan at a pinned commit with this manifest until lan carries its own
+# infra/repo.toml.
+schema = "quirq-repo/1"
+
+[qq]
+version = "0.1.0"
+
+[toolchains.go]
+version = "1.27"     # lan's go.mod says go 1.27.2; placeholder digest until quirq-ai/toolchains builds Go
+platforms."linux-x86_64" = { source = "https://github.com/quirq-ai/toolchains/releases/download/go-1.27/go-1.27-linux-x86_64.tar.zst", digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
+
+[[targets]]
+name = "cli"
+kind = "go-module"
+srcs = ["cli/**"]
+params = { dir = "cli" }
+
+[[targets]]
+name = "server"
+kind = "go-module"
+srcs = ["server/**"]
+params = { dir = "server" }
