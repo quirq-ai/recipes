@@ -8,7 +8,10 @@
             output and writes JUnit XML (one case per test, one per package that fails to build)
 
 Every command runs with GOTOOLCHAIN=local, so Go never downloads another toolchain because a
-go.mod asks for one, and GOFLAGS=-mod=readonly, so a build never rewrites go.mod or go.sum.
+go.mod asks for one, and GOFLAGS=-mod=readonly, so a build never rewrites go.mod or go.sum. Only
+fetch reaches the network: build and test run with GOPROXY=off, from the module cache fetch filled.
+A module that requires others must commit its go.sum (`go mod download` would write one).
+The manifest pins an exact Go version (`1.27.5`), which fetch checks.
 
 params (all optional):
     dir       the module directory, relative to the repo root (default "."); a repo with several
@@ -18,6 +21,7 @@ params (all optional):
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path, PurePosixPath
 
 from qqrecipes.contract import Adapter, ContractError
@@ -26,17 +30,18 @@ TOOLCHAIN = "go"
 GO = "{toolchain:go}go"
 KNOWN = {"dir", "packages", "vet"}
 ENV = {"GOTOOLCHAIN": "local", "GOFLAGS": "-mod=readonly"}
+OFFLINE = {**ENV, "GOPROXY": "off"}  # build and test: nothing from the network
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+REQUIRE = re.compile(r"^\s*require\b", re.M)
 
 
-def pinned_version(ctx) -> str | None:
-    """`1.27.5` or `1.27` from the manifest's `[toolchains.go] version`, if it is plain numbers."""
-    parts = str(ctx.toolchains.get(TOOLCHAIN, {}).get("version", "")).split(".")
-    numeric = []
-    for p in parts[:3]:
-        if not p.isdigit():
-            break
-        numeric.append(p)
-    return ".".join(numeric) if len(numeric) >= 2 else None
+def pinned_version(ctx, target) -> str:
+    """The exact `1.27.5` from the manifest's `[toolchains.go] version`; anything else is refused."""
+    version = str(ctx.toolchains.get(TOOLCHAIN, {}).get("version", ""))
+    if not VERSION.fullmatch(version):
+        raise ContractError(f"target {target.name!r} (go-module): [toolchains.go] version {version!r} must be"
+                            " an exact Go version such as 1.27.5")
+    return version
 
 
 class GoModule(Adapter):
@@ -58,6 +63,10 @@ class GoModule(Adapter):
         if not (Path(ctx.repo) / p / "go.mod").is_file():
             raise ContractError(f"target {target.name!r} (go-module): no go.mod in {p.as_posix()!r};"
                                 " set params.dir to the module directory")
+        module = Path(ctx.repo) / p
+        if REQUIRE.search((module / "go.mod").read_text(errors="replace")) and not (module / "go.sum").is_file():
+            raise ContractError(f"target {target.name!r} (go-module): {p.as_posix()}/go.mod requires modules but"
+                                " there is no go.sum; commit it (`go mod tidy`), so fetch verifies what it downloads")
         packages = target.params.get("packages", ["./..."])
         if (not isinstance(packages, list) or not packages
                 or not all(isinstance(x, str) and x and not x.startswith("-") for x in packages)):
@@ -68,19 +77,18 @@ class GoModule(Adapter):
             raise ContractError(f"target {target.name!r} (go-module): params.vet must be true or false")
         return {"dir": p.as_posix(), "packages": packages, "vet": vet}
 
-    def _action(self, target, ctx, capability, name, argv, s, **kw):
-        return self.action(target, ctx, capability, name, argv, env=ENV, workdir=s["dir"], **kw)
+    def _action(self, target, ctx, capability, name, argv, s, env=OFFLINE, **kw):
+        return self.action(target, ctx, capability, name, argv, env=env, workdir=s["dir"], **kw)
 
     def fetch(self, target, ctx):
         s = self._settings(target, ctx)
         actions = []
-        version = pinned_version(ctx)
-        if version:
-            actions.append(self._action(target, ctx, "fetch", "toolchain-check",
-                                        [GO, "run", "{adapter}/qq_gotest.go", "-version", version], s))
+        version = pinned_version(ctx, target)
+        actions.append(self._action(target, ctx, "fetch", "toolchain-check",
+                                    [GO, "run", "{adapter}/qq_gotest.go", "-version", version], s, env=ENV))
         # Downloads into the module cache: network, and nothing under {out}, so never cached.
         actions.append(self._action(target, ctx, "fetch", "download", [GO, "mod", "download"], s,
-                                    cacheable=False))
+                                    env=ENV, cacheable=False))
         return actions
 
     def build(self, target, ctx):

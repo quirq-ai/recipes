@@ -7,7 +7,7 @@ schema = "quirq-repo/1"
 version = "0.1.0"
 
 [toolchains.go]
-version = "1.27"     # lan's go.mod says go 1.27.2; placeholder digest until quirq-ai/toolchains builds Go
+version = "1.27.5"   # exact, as fetch checks; lan's go.mod says go 1.27.2. Placeholder digest until quirq-ai/toolchains builds Go
 platforms."linux-x86_64" = { source = "https://github.com/quirq-ai/toolchains/releases/download/go-1.27/go-1.27-linux-x86_64.tar.zst", digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
 
 [[targets]]

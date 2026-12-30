@@ -15,7 +15,16 @@ ADAPTER_DIR = Path(loader.adapter_dir(loader.load("go-module")))
 needs_go = pytest.mark.skipif(shutil.which("go") is None, reason="go not installed")
 
 
-def manifest(params="", version="1.27", srcs='["**"]', name="mod"):
+def local_go() -> str:
+    """The Go on PATH, as an exact version, so the end-to-end runs pass fetch's version check."""
+    import subprocess
+    if shutil.which("go") is None:
+        return "1.27.5"
+    out = subprocess.run(["go", "env", "GOVERSION"], capture_output=True, text=True).stdout.strip()
+    return out.removeprefix("go")
+
+
+def manifest(params="", version="1.27.5", srcs='["**"]', name="mod"):
     return textwrap.dedent(f"""\
         schema = "quirq-repo/1"
         [qq]
@@ -62,8 +71,25 @@ def test_fetch_checks_the_pinned_version_then_downloads(tmp_path):
     assert acts[0].toolchains[0][0] == "go"
 
 
-def test_an_unplain_version_skips_the_check(tmp_path):
-    assert [a.name for a in actions(module(tmp_path), "fetch", version="latest")] == ["download"]
+@pytest.mark.parametrize("version", ["latest", "1.27", "1.27.5rc1", "1.270", "go1.27.5"])
+def test_a_version_that_is_not_exact_is_refused(tmp_path, version):
+    with pytest.raises(ContractError, match="exact Go version"):
+        actions(module(tmp_path), "fetch", version=version)
+
+
+def test_only_fetch_reaches_the_network(tmp_path):
+    for cap in ("fetch", "build", "test"):
+        for a in actions(module(tmp_path), cap):
+            assert (dict(a.env).get("GOPROXY") == "off") is (cap != "fetch"), (cap, a.name)
+
+
+def test_a_module_with_requirements_needs_its_go_sum(tmp_path):
+    repo = module(tmp_path)
+    (repo / "go.mod").write_text("module example.com/m\n\ngo 1.21\n\nrequire example.com/dep v1.0.0\n")
+    with pytest.raises(ContractError, match="no go.sum"):
+        actions(repo, "fetch")
+    (repo / "go.sum").write_text("")
+    assert [a.name for a in actions(repo, "fetch")] == ["toolchain-check", "download"]
 
 
 def test_every_command_keeps_the_local_toolchain_and_a_readonly_module(tmp_path):
@@ -113,7 +139,7 @@ def test_bad_params_are_errors(tmp_path, params, message):
 def test_a_module_builds_and_tests_end_to_end(tmp_path):
     repo = module(tmp_path / "repo")
     (repo / "infra").mkdir()
-    (repo / "infra" / "repo.toml").write_text(manifest(version="0"))  # "0" skips the version check
+    (repo / "infra" / "repo.toml").write_text(manifest(version=local_go()))
     out = tmp_path / "out"
     for goal in ("fetch", "build", "test"):
         assert main(["execute", goal, "--repo", str(repo), "--out", str(out)]) == 0
@@ -126,7 +152,7 @@ def test_a_module_builds_and_tests_end_to_end(tmp_path):
 def test_a_failing_test_fails_and_is_named_in_junit(tmp_path):
     repo = module(tmp_path / "repo", test_body='t.Fatal("broken on purpose")')
     (repo / "infra").mkdir()
-    (repo / "infra" / "repo.toml").write_text(manifest(version="0"))
+    (repo / "infra" / "repo.toml").write_text(manifest(version=local_go()))
     out = tmp_path / "out"
     assert main(["execute", "test", "--repo", str(repo), "--out", str(out)]) != 0
     suite = ET.parse(out / "junit" / "mod.go.xml").getroot()
@@ -138,11 +164,14 @@ def test_a_failing_test_fails_and_is_named_in_junit(tmp_path):
 def test_a_package_that_does_not_compile_is_a_failed_case(tmp_path):
     repo = module(tmp_path / "repo", test_body="undefined()")
     (repo / "infra").mkdir()
-    (repo / "infra" / "repo.toml").write_text(manifest(version="0", params='params = { vet = false }'))
+    (repo / "infra" / "repo.toml").write_text(manifest(version=local_go(), params='params = { vet = false }'))
     out = tmp_path / "out"
     assert main(["execute", "test", "--repo", str(repo), "--out", str(out)]) != 0
     suite = ET.parse(out / "junit" / "mod.go.xml").getroot()
     assert int(suite.get("failures")) >= 1
+    # The compiler's own words reach both the JUnit and the log, not only "[build failed]".
+    assert any("undefined" in (f.text or "") for f in suite.iter("failure"))
+    assert "undefined" in (out / "logs" / "mod.test.test.log").read_text()
 
 
 @needs_go
@@ -152,7 +181,7 @@ def test_a_module_with_one_command_leaves_no_binary(tmp_path):
     (repo / "go.mod").write_text("module example.com/tool\n\ngo 1.21\n")
     (repo / "main.go").write_text("package main\n\nfunc main() {}\n")
     (repo / "infra").mkdir()
-    (repo / "infra" / "repo.toml").write_text(manifest(version="0", name="tool"))
+    (repo / "infra" / "repo.toml").write_text(manifest(version=local_go(), name="tool"))
     assert main(["execute", "build", "--repo", str(repo), "--out", str(tmp_path / "out")]) == 0
     assert sorted(p.name for p in repo.iterdir()) == ["go.mod", "infra", "main.go"]
 

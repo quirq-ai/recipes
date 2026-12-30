@@ -141,8 +141,13 @@ def stop_group(child: subprocess.Popen, grace_s: float = STOP_GRACE_S) -> None:
             pass
 
     signal_group(signal.SIGTERM)
+    deadline = time.monotonic() + grace_s
     try:
         child.wait(timeout=grace_s)
+        # The leader is gone, but what it started may still be cleaning up after the same SIGTERM:
+        # give the rest of the group what is left of the grace period before the SIGKILL.
+        while time.monotonic() < deadline and _group_alive(child.pid):
+            time.sleep(0.05)
     except subprocess.TimeoutExpired:
         pass
     finally:  # also when a second signal cuts the wait short: then it stops at once
@@ -151,6 +156,17 @@ def stop_group(child: subprocess.Popen, grace_s: float = STOP_GRACE_S) -> None:
             child.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether any process is left in the group (one that has exited but is not yet reaped counts)."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def junit_path(action: Action, env: Env) -> Path | None:
