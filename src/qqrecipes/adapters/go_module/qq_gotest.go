@@ -1,6 +1,6 @@
 // qq_gotest: the go-module adapter's helper (recipes). Standard library only.
 //
-//	go run qq_gotest.go -version WANT          exit 1 unless this Go is WANT (1.27 or 1.27.5)
+//	go run qq_gotest.go -version WANT          exit 1 unless this Go is exactly WANT (1.27.5)
 //	go run qq_gotest.go JUNIT [PACKAGES...]    go test -json PACKAGES, written to JUNIT as JUnit XML
 //
 // The test mode runs the `go` on PATH (the pinned toolchain comes first there), prints the test
@@ -22,11 +22,13 @@ import (
 )
 
 type event struct {
-	Action  string
-	Package string
-	Test    string
-	Elapsed float64
-	Output  string
+	Action      string
+	Package     string
+	Test        string
+	Elapsed     float64
+	Output      string
+	ImportPath  string // build-output events: the package being built
+	FailedBuild string // a package's fail event: the package whose build failed
 }
 
 type failure struct {
@@ -66,7 +68,7 @@ func tail(s string) string {
 
 func checkVersion(want string) int {
 	got := strings.TrimPrefix(runtime.Version(), "go")
-	if got == want || strings.HasPrefix(got, want+".") {
+	if got == want {
 		return 0
 	}
 	fmt.Fprintf(os.Stderr, "pinned Go %s, found %s\n", want, got)
@@ -99,6 +101,7 @@ func main() {
 	outputs := map[string]*strings.Builder{} // package or package/test -> output
 	results := map[string]event{}            // package/test -> its final event
 	pkgResult := map[string]event{}
+	buildOut := map[string]*strings.Builder{} // import path -> its compiler output
 	var order []string
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 1<<20), 16<<20)
@@ -120,6 +123,17 @@ func main() {
 			if !ok {
 				b = &strings.Builder{}
 				outputs[key] = b
+			}
+			if b.Len() < 4*maxOutput {
+				b.WriteString(ev.Output)
+			}
+		case "build-output":
+			// Compiler errors arrive as these events (Go 1.24 and later), not as plain lines.
+			fmt.Print(ev.Output)
+			b, ok := buildOut[ev.ImportPath]
+			if !ok {
+				b = &strings.Builder{}
+				buildOut[ev.ImportPath] = b
 			}
 			if b.Len() < 4*maxOutput {
 				b.WriteString(ev.Output)
@@ -172,8 +186,11 @@ func main() {
 		ev := pkgResult[name]
 		if ev.Action == "fail" && !failedPkgs[name] {
 			out := ""
-			if b := outputs[name]; b != nil {
+			if b := buildOut[ev.FailedBuild]; ev.FailedBuild != "" && b != nil {
 				out = b.String()
+			}
+			if b := outputs[name]; b != nil {
+				out += b.String()
 			}
 			suite.Cases = append(suite.Cases, testcase{Classname: name, Name: "(package)",
 				Time: fmt.Sprintf("%.3f", ev.Elapsed), Failure: &failure{Message: "package failed", Text: tail(out)}})
